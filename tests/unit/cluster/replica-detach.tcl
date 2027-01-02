@@ -148,3 +148,17 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-require-full-
         assert_equal PONG [R 1 PING]
     }
 } leave_last_slot_unassigned
+
+start_cluster 1 1 {tags {external:skip cluster}} {
+    test "CLUSTER REPLICATE is not allowed from scripts" {
+        wait_for_sync [srv -1 client]
+        R 0 FUNCTION LOAD {#!lua name=detach
+            server.register_function{function_name='detach', callback=function() return server.call('CLUSTER', 'REPLICATE', 'NO', 'ONE') end, flags={'no-writes'}}
+        }
+        wait_for_ofs_sync [srv 0 client] [srv -1 client]
+
+        assert_error {*This Valkey command is not allowed from script*} {R 1 FCALL_RO detach 0}
+        assert_error {*This Valkey command is not allowed from script*} {R 1 EVAL {return server.call('CLUSTER', 'REPLICATE', 'NO', 'ONE')} 0}
+        assert_equal {slave} [lindex [R 1 ROLE] 0]
+    }
+}

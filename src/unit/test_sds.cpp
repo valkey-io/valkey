@@ -474,6 +474,16 @@ TEST_F(SdsTest, TestSdssplitargs) {
     sargv = sdssplitargs("'unterminated '\"double quotes", &len);
     ASSERT_EQ(0, len);
     ASSERT_EQ(sargv, nullptr);
+
+    /* A raw 0xFF (\377) byte is kept unquoted, in double quotes, in single
+     * quotes and after a backslash in double quotes. */
+    sargv = sdssplitargs("a\377b \"\377\" '\377' \"\\\377\"", &len);
+    ASSERT_EQ(4, len);
+    ASSERT_TRUE(sdslen(sargv[0]) == 3 && memcmp(sargv[0], "a\377b", 3) == 0);
+    ASSERT_TRUE(sdslen(sargv[1]) == 1 && sargv[1][0] == '\377');
+    ASSERT_TRUE(sdslen(sargv[2]) == 1 && sargv[2][0] == '\377');
+    ASSERT_TRUE(sdslen(sargv[3]) == 1 && sargv[3][0] == '\377');
+    sdsfreesplitres(sargv, len);
 }
 
 
@@ -678,6 +688,30 @@ TEST_F(SdsTest, TestSdsnsplitargs) {
     ASSERT_EQ(0, len);
     sdsfree(complex_str);
 }
+
+#if (LONG_MAX == LLONG_MAX)
+TEST_F(SdsTest, TestSdsnsplitargsLargerThanUINT32MAX) {
+    if (!large_memory) GTEST_SKIP() << "Skipping large memory test";
+
+#ifdef VALKEY_ADDRESS_SANITIZER
+    /* Skip under ASAN: the 4GB input and the 4GB argument plus ASAN overhead
+     * exceed GitHub runner limits. */
+    GTEST_SKIP() << "Skipping large memory test under address sanitizer";
+#endif
+
+    /* One byte past 2^32, so a 32-bit length wraps to 1. */
+    size_t arg_len = (1ull << 32) + 1;
+    sds line = sdsnewlen(SDS_NOINIT, arg_len);
+    memset(line, 'a', arg_len);
+    int len;
+    sds *sargv = sdsnsplitargs(line, arg_len, &len);
+    ASSERT_NE(sargv, nullptr);
+    ASSERT_EQ(1, len);
+    ASSERT_EQ(arg_len, sdslen(sargv[0]));
+    sdsfreesplitres(sargv, len);
+    sdsfree(line);
+}
+#endif
 
 /* This test is disabled by default because it takes a long time to run (1M iterations).
  * It's used for performance comparison between sdsnsplitargs and sdssplitargs.

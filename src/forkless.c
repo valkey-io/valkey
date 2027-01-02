@@ -4,6 +4,8 @@
 #include "mutexqueue.h"
 #include "rdb.h"
 #include "bio.h"
+#include "module.h"
+#include "cluster_migrateslots.h"
 
 static const void *PROCESS_COMPLETE_ITEM = (void *)-1;
 static const int SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS = 200;
@@ -31,6 +33,10 @@ typedef struct {
             int rdbver;
             sds header_buf;
             sds footer_buf;
+            /* Under reply blocking, the replication offset at the end of the
+             * keyspace scan; -1 otherwise. The RDB carries every write up to
+             * it, so the EOF marker is held back until it is durable. */
+            long long durable_cut_offset;
         } repl;
     } u;
 } forklessSaveInfo;
@@ -255,6 +261,34 @@ static int writeSyncPreamble(forklessSaveInfo *saveInfo) {
  *  - The RDB header has been written (magic, aux fields, functions)
  *  - The DB size hints have been written
  * This function is responsible for writing all of the dictionary entries. */
+/* Under reply blocking, wait until the writes the RDB carries are durable before
+ * ending the stream: the replica must not load data the primary could still
+ * lose on a crash. The main thread publishes the durable offset; this thread
+ * only reads it. Returns C_OK to go on, or C_ERR if every replica went away.
+ * Sets *terminated if the save is cancelled while waiting. */
+static int waitForDurableCutOffset(forklessSaveInfo *saveInfo, bool *terminated) {
+    long long cut = saveInfo->u.repl.durable_cut_offset;
+    if (cut < 0 || replyBlockingDurableOffsetForThreads() >= cut) return C_OK;
+
+    serverLog(LL_NOTICE, "forkless-save: waiting for offset %lld to be durable before the RDB EOF", cut);
+    while (replyBlockingDurableOffsetForThreads() < cut) {
+        if (forklessSaveShouldAbort(&saveInfo->save_rio)) {
+            *terminated = true;
+            return C_OK;
+        }
+        handleClosingClients(saveInfo);
+        if (listLength(saveInfo->u.repl.clients) == 0) {
+            serverLog(LL_WARNING, "forkless-save: all replicas disconnected while waiting for durability");
+            return C_ERR;
+        }
+        usleep(1000);
+    }
+    /* A cancel (e.g. on demotion) can come with a durable offset of
+     * LLONG_MAX, which ends the loop above before it sees the cancel. */
+    if (forklessSaveShouldAbort(&saveInfo->save_rio)) *terminated = true;
+    return C_OK;
+}
+
 static void *forklessSaveProcessor(void *arg) {
     serverAssert(!onServerMainThread());
     forklessSaveInfo *saveInfo = arg;
@@ -379,6 +413,7 @@ static void *forklessSaveProcessor(void *arg) {
      * tail (repl aux + module AFTER_RDB aux), then emit the EOF opcode + checksum
      * and the EOF end marker here. */
     if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET) {
+        if (!terminated && err == C_OK) err = waitForDurableCutOffset(saveInfo, &terminated);
         if (!terminated && err == C_OK) {
             sds footer = saveInfo->u.repl.footer_buf;
             if (footer == NULL) {
@@ -616,7 +651,7 @@ void retireForklessManagedReplica(client *c) {
         if (listLength(server.replicas) == 0) server.repl_no_replicas_since = server.unixtime;
         refreshGoodReplicasCount();
     }
-    c->flag.replica = 0;
+    c->flag.replica_or_monitor = 0;
     c->flag.monitor = 0;
 
     freeReplicaReferencedReplBuffer(c);
@@ -760,6 +795,15 @@ int forklessSaveToDisk(const char *filename) {
     char tmpfile[256];
     snprintf(tmpfile, sizeof(tmpfile), "temp-forkless-%d-%lld.rdb", (int)getpid(), (long long)server.stat_rdb_saves);
 
+    /* The rename and unlink run later on a BIO thread, after CONFIG SET dir may
+     * have changed the cwd. Resolve both paths now so the snapshot lands in the
+     * dir the save started in, as it does for a fork-based save. */
+    char cwd[MAXPATHLEN];
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        serverLog(LL_WARNING, "forkless-save: failed to get current directory: %s", strerror(errno));
+        return C_ERR;
+    }
+
     FILE *file = fopen(tmpfile, "wb");
     if (file == NULL) {
         serverLog(LL_WARNING, "forkless-save: failed to open temp file [%s] for forkless save: %s",
@@ -768,8 +812,8 @@ int forklessSaveToDisk(const char *filename) {
     }
 
     forklessSaveInfo *saveInfo = zcalloc(sizeof(forklessSaveInfo));
-    saveInfo->u.file.temp_file = sdsnew(tmpfile);
-    saveInfo->u.file.final_file = sdsnew(filename);
+    saveInfo->u.file.temp_file = sdscatfmt(sdsempty(), "%s/%s", cwd, tmpfile);
+    saveInfo->u.file.final_file = sdscatfmt(sdsempty(), "%s/%s", cwd, filename);
     saveInfo->write_target = RDB_WRITE_TARGET_DISK;
 
     rioInitWithFile(&saveInfo->save_rio, file);
@@ -829,6 +873,31 @@ void forklessSaveCancel(void) {
         currentForklessSave->cancel_requested = true;
         pthread_mutex_unlock(&forkless_rename_mutex);
     }
+}
+
+/* Cancels the running forkless save if it streams to replicas. */
+void forklessSaveCancelReplicaSync(void) {
+    serverAssert(onServerMainThread());
+    if (currentForklessSave == NULL || currentForklessSave->write_target != RDB_WRITE_TARGET_SOCKET) return;
+    serverLog(LL_NOTICE, "forkless-save: cancelling the replica sync");
+    forklessSaveCancel();
+}
+
+/* Why a forkless save can't be used right now, for any save or sync. */
+forklessFallbackReason forklessSaveFallbackReason(void) {
+    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
+    /* A forkless save currently doesn't include slot import state or importing keys. */
+    if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
+    return FORKLESS_FALLBACK_NONE;
+}
+
+/* Why a forkless save can't serve a sync cohort, on top of the reasons in
+ * forklessSaveFallbackReason(). */
+forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
+    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
+    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
+    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
+    return FORKLESS_FALLBACK_NONE;
 }
 
 int isForklessSaveInProgress(void) {
@@ -944,6 +1013,18 @@ static bool forklessDoneIteratingKeyspace(void *privdata) {
     serverLog(LL_NOTICE, "forkless-save: replication done - primary_repl_offset: %lld",
               server.primary_repl_offset);
 
+    /* Writes made during the scan were inlined into the RDB and the keyspace
+     * reflects them, so the replica must not finish loading it before they are
+     * durable on this node. Record the offset the bg thread waits for, and
+     * publish the current durable offset so the wait does not start from a
+     * value left over from before reply blocking was enabled. */
+    if (isPrimaryReplyBlockingEnabled()) {
+        saveInfo->u.repl.durable_cut_offset = server.primary_repl_offset;
+        replyBlockingPublishDurableOffset();
+    } else {
+        saveInfo->u.repl.durable_cut_offset = -1;
+    }
+
     /* Stage the RDB tail for the bg thread. On failure, footer_buf stays NULL
      * and the bg thread fails the save cleanly when it finds no tail to write. */
     if (renderForklessRdbTail(saveInfo) == C_ERR) {
@@ -980,8 +1061,8 @@ int forklessSaveToSockets(int req, int rdbver) {
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         serverAssert(c->repl_data);
-        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END &&
-            isReplicaInCohort(c, req, rdbver, ALGO_NONE)) {
+        replCohortKey cohort_key = {req, rdbver, ALGO_NONE};
+        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END && isReplicaInCohort(c, &cohort_key)) {
             client_ids = sdscatprintf(client_ids, " %s (client %llu)", replicationGetReplicaName(c),
                                       (unsigned long long)c->id);
             listAddNodeTail(saveInfo->u.repl.clients, c);

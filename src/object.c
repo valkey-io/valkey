@@ -865,7 +865,7 @@ void dismissSetObject(robj *o, size_t size_hint) {
 void dismissZsetObject(robj *o, size_t size_hint) {
     if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(o);
-        unsigned long len = orderedIndexLength(zs->oi);
+        unsigned long len = hashtableSize(zs->ht);
         serverAssert(len != 0);
         /* We iterate all nodes only when average member size is bigger than a
          * page size, and there's a high chance we'll actually dismiss something. */
@@ -1300,6 +1300,7 @@ int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const cha
     }
 }
 
+
 int getIntFromObjectOrReply(client *c, robj *o, int *target, const char *msg) {
     long value;
 
@@ -1580,6 +1581,7 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     if (server.aof_state != AOF_OFF) {
         mem += sdsAllocSize(server.aof_buf) + sdsAllocSize(server.aof_retry_buf);
     }
+    mem += server.aof_bio_flush_buf_alloc;
     mh->aof_buffer = mem;
     mem_total += mem;
 

@@ -316,7 +316,7 @@ size_t valkey_strlcpy(char *dst, const char *src, size_t dsize);
 
 static void cliPushHandler(void *, void *);
 
-uint16_t crc16(const char *buf, int len);
+uint16_t crc16(const char *buf, size_t len);
 
 static void cliRefreshPrompt(void) {
     if (config.eval_ldb) return;
@@ -2392,16 +2392,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                           !strcasecmp(command, "sunsubscribe"));
     if (!strcasecmp(command, "sync") || !strcasecmp(command, "psync")) config.replica_mode = 1;
 
-    /* When the user manually calls SCRIPT DEBUG, set up the activation of
-     * debugging mode on the next eval if needed. */
-    if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug")) {
-        if (!strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync")) {
-            config.enable_ldb_on_eval = 1;
-        } else {
-            config.enable_ldb_on_eval = 0;
-        }
-    }
-
     /* Actually activate LDB on EVAL if needed. */
     if (!strcasecmp(command, "eval") && config.enable_ldb_on_eval) {
         config.eval_ldb = 1;
@@ -2476,6 +2466,14 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 }
             }
 
+            /* When the user manually calls SCRIPT DEBUG, set up the activation of
+             * debugging mode on the next eval if needed. On error, the server
+             * keeps its previous mode, so keep ours too. */
+            if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug") &&
+                config.last_cmd_type != VALKEY_REPLY_ERROR) {
+                config.enable_ldb_on_eval = !strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync");
+            }
+
             /* Store database number when SELECT was successfully executed. */
             if (!strcasecmp(command, "select") && argc == 2 && config.last_cmd_type != VALKEY_REPLY_ERROR) {
                 config.conn_info.input_dbnum = config.dbnum = atoi(argv[1]);
@@ -2486,7 +2484,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.in_multi = 1;
                 config.pre_multi_dbnum = config.dbnum;
                 cliRefreshPrompt();
-            } else if (!strcasecmp(command, "exec") && argc == 1 && config.in_multi) {
+            } else if (!strcasecmp(command, "exec") && config.in_multi) {
                 config.in_multi = 0;
                 if (config.last_cmd_type == VALKEY_REPLY_ERROR || config.last_cmd_type == VALKEY_REPLY_NIL) {
                     config.conn_info.input_dbnum = config.dbnum = config.pre_multi_dbnum;
@@ -2852,6 +2850,10 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
             config.sslconfig.ciphersuites = argv[++i];
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        } else if (!strcmp(argv[i], "--tls-groups") && !lastarg) {
+            config.sslconfig.groups = argv[++i];
+#endif
 #endif
 #ifdef USE_RDMA
         } else if (!strcmp(argv[i], "--rdma")) {
@@ -3005,6 +3007,10 @@ static void usage(int err) {
         "                     See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
         "                     and specifically for TLSv1.3 ciphersuites.\n"
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        "  --tls-groups <list> Sets the list of preferred TLS groups\n"
+        "                     in order of preference from highest to lowest separated by colon (\":\").\n"
+#endif
 #endif
         "";
     const char *rdma_usage =
@@ -3083,6 +3089,7 @@ static void usage(int err) {
             "                     Default time interval is 15 sec. Change it using -i.\n"
             "  --latency-dist     Shows latency as a spectrum, requires xterm 256 colors.\n"
             "                     Default time interval is 1 sec. Change it using -i.\n"
+            "  --mono             Use a monochrome palette with --latency-dist.\n"
             "  --lru-test <keys>  Simulate a cache workload with an 80-20 distribution.\n"
             "  --replica          Simulate a replica showing commands received from the primaries.\n"
             "  --rdb <filename>   Transfer an RDB dump from remote server to local file.\n"
@@ -3578,7 +3585,13 @@ static int evalMode(int argc, char **argv) {
                 context,
                 config.eval_ldb_sync ? "SCRIPT DEBUG sync %s" : "SCRIPT DEBUG yes %s",
                 engine_name ? engine_name : "");
-            if (reply) freeReplyObject(reply);
+            /* Don't run the script if it can't be debugged, since it would
+             * run normally and its changes would be retained. */
+            if (reply == NULL || reply->type == VALKEY_REPLY_ERROR) {
+                fprintf(stderr, "Can't start debugging session: %s\n", reply ? reply->str : context->errstr);
+                exit(1);
+            }
+            freeReplyObject(reply);
         }
 
         if (engine_name) {
@@ -3781,13 +3794,14 @@ clusterManagerCommandDef clusterManagerCommands[] = {
      "search-multiple-owners,fix-with-unreachable-primaries"},
     {"reshard", clusterManagerCommandReshard, -1, "<host:port> or <host> <port> - separated by either colon or space",
      "from <arg>,to <arg>,slots <arg>,yes,timeout <arg>,pipeline <arg>,"
-     "replace"},
+     "replace,use-atomic-slot-migration"},
     {"rebalance", clusterManagerCommandRebalance, -1,
      "<host:port> or <host> <port> - separated by either colon or space",
      "weight <node1=w1...nodeN=wN>,use-empty-primaries,"
-     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace"},
+     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace,"
+     "use-atomic-slot-migration"},
     {"add-node", clusterManagerCommandAddNode, 2, "new_host:new_port existing_host:existing_port",
-     "replica,primaries-id <arg>"},
+     "replica,primary-id <arg>"},
     {"del-node", clusterManagerCommandDeleteNode, 2, "host:port node_id", NULL},
     {"call", clusterManagerCommandCall, -2, "host:port command arg arg ... arg", "only-primaries,only-replicas"},
     {"set-timeout", clusterManagerCommandSetTimeout, 2, "host:port milliseconds", NULL},
@@ -4509,8 +4523,8 @@ static sds clusterManagerNodeGetJSON(clusterManagerNode *node, unsigned long err
  * However if the key contains the {...} pattern, only the part between
  * { and } is hashed. This may be useful in the future to force certain
  * keys to be in the same node (assuming no resharding is in progress). */
-static unsigned int clusterManagerKeyHashSlot(char *key, int keylen) {
-    int s, e; /* start-end indexes of { and } */
+static unsigned int clusterManagerKeyHashSlot(char *key, size_t keylen) {
+    size_t s, e; /* start-end indexes of { and } */
 
     for (s = 0; s < keylen; s++)
         if (key[s] == '{') break;
@@ -9217,6 +9231,10 @@ static int getDatabases(valkeyContext *ctx) {
         dbnum = config.cluster_mode ? 1 : 16;
         fprintf(stderr, "%s fails: %s, use default value %d instead\n",
                 config.cluster_mode ? cluster : standalone, reply->str, dbnum);
+    } else if (config.cluster_mode && reply->elements == 0) {
+        /* Servers older than 9.0 don't have cluster-databases and only support
+         * database 0 in cluster mode. */
+        dbnum = 1;
     } else {
         assert(reply->elements == 2);
         dbnum = atoi(reply->element[1]->str);

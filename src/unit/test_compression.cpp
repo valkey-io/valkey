@@ -1437,6 +1437,136 @@ TEST(CompressionTest, streamWriterWriteAfterFinish) {
     dynamicBufFree(&db);
 }
 
+TEST(CompressionTest, streamWriterStagingBoundariesRoundTrip) {
+    const size_t k64 = 64 * 1024;
+    const size_t small_run_len = k64 + 137;
+    const size_t boundary_sizes[] = {
+        k64,
+        200 * 1024,
+        (1024 * 1024) + (200 * 1024),
+        k64 - 1,
+        k64 + 1,
+        (1024 * 1024) + 100,
+    };
+    const size_t num_boundaries = sizeof(boundary_sizes) / sizeof(boundary_sizes[0]);
+    const size_t staged_prefix = 73;
+    const size_t final_tail = 19;
+
+    /* Total input size:
+     *   - small_run_len (1..16 byte writes crossing 64 KiB)
+     *   - exact top-up to reach a clean 64 KiB boundary (k64 - (small_run_len % k64))
+     *   - direct boundary writes from empty staging buffer
+     *   - staged_prefix + each boundary size (crossing 64 KiB with staged bytes)
+     *   - final_tail staged and flushed by streamWriterFinish */
+    const size_t exact_fill_len = k64 - (small_run_len % k64);
+    size_t total_len = small_run_len + exact_fill_len + final_tail;
+    for (size_t i = 0; i < num_boundaries; i++) {
+        total_len += boundary_sizes[i];
+        total_len += staged_prefix + boundary_sizes[i];
+    }
+
+    uint8_t *payload = (uint8_t *)zmalloc(total_len);
+    uint8_t *decoded = (uint8_t *)zmalloc(total_len);
+
+    for (int compressible = 0; compressible <= 1; compressible++) {
+        if (compressible) {
+            for (size_t i = 0; i < total_len; i++) {
+                payload[i] = (uint8_t)((i / 17) & 0xFF);
+            }
+        } else {
+            fillRoundTripPayload(payload, total_len);
+        }
+
+        for (size_t a = 0; a < sizeof(testCompressionAlgos) / sizeof(testCompressionAlgos[0]); a++) {
+            compressionAlgo algo = testCompressionAlgos[a];
+            DynamicBuf db;
+            dynamicBufInit(&db);
+            streamWriter writer;
+            ASSERT_EQ(streamWriterInit(&writer, algo, true, emitToDynamicBuf, &db), C_OK)
+                << compressionAlgoName(algo);
+
+            size_t off = 0;
+            /* 1. Accumulate 1..16 byte writes across the 64 KiB threshold. */
+            size_t step = 1;
+            while (off < small_run_len) {
+                size_t chunk = step;
+                if (chunk > small_run_len - off) chunk = small_run_len - off;
+                ASSERT_EQ(streamWriterWrite(&writer, payload + off, chunk), C_OK)
+                    << compressionAlgoName(algo);
+                off += chunk;
+                step = (step % 16) + 1;
+            }
+            EXPECT_GT(writer.in_buf_len, 0u);
+
+            /* 2. Fill the 64 KiB staging buffer exactly. */
+            EXPECT_EQ(exact_fill_len, k64 - writer.in_buf_len);
+            ASSERT_EQ(streamWriterWrite(&writer, payload + off, exact_fill_len), C_OK)
+                << compressionAlgoName(algo);
+            off += exact_fill_len;
+            EXPECT_EQ(writer.in_buf_len, 0u);
+
+            /* 3. Zero-byte write mid-stream must be a no-op. */
+            ASSERT_EQ(streamWriterWrite(&writer, NULL, 0), C_OK);
+            EXPECT_EQ(writer.in_buf_len, 0u);
+
+            /* 4. Boundary-sized writes from an empty staging buffer (bypass & staging). */
+            for (size_t i = 0; i < num_boundaries; i++) {
+                ASSERT_EQ(streamWriterWrite(&writer, payload + off, boundary_sizes[i]), C_OK)
+                    << compressionAlgoName(algo);
+                off += boundary_sizes[i];
+            }
+
+            /* 5. Boundary-sized writes while bytes are already staged (top-up + direct + tail). */
+            for (size_t i = 0; i < num_boundaries; i++) {
+                ASSERT_EQ(streamWriterWrite(&writer, payload + off, staged_prefix), C_OK)
+                    << compressionAlgoName(algo);
+                off += staged_prefix;
+                ASSERT_EQ(streamWriterWrite(&writer, payload + off, boundary_sizes[i]), C_OK)
+                    << compressionAlgoName(algo);
+                off += boundary_sizes[i];
+            }
+
+            /* 6. Final small write flushed on finish (and idempotent second finish). */
+            ASSERT_EQ(streamWriterWrite(&writer, payload + off, final_tail), C_OK)
+                << compressionAlgoName(algo);
+            off += final_tail;
+            ASSERT_EQ(off, total_len);
+            ASSERT_EQ(streamWriterFinish(&writer), C_OK) << compressionAlgoName(algo);
+            ASSERT_EQ(streamWriterFinish(&writer), C_OK) << compressionAlgoName(algo);
+            streamWriterFree(&writer);
+
+            MemReader source = {};
+            source.data = db.data;
+            source.len = sdslen((const char *)db.data);
+            streamReaderConfig cfg = makeReaderConfig(false, STREAM_READER_BUFFER_SIZE_MIN, false);
+            streamReader reader;
+            ASSERT_EQ(streamReaderInit(&reader, &cfg, memReaderRead, &source, NULL), C_OK)
+                << compressionAlgoName(algo);
+
+            size_t read_total = 0;
+            while (read_total < total_len) {
+                size_t want = total_len - read_total;
+                if (want > 4096) want = 4096;
+                ssize_t nread = streamReaderRead(&reader, decoded + read_total, want);
+                ASSERT_GT(nread, 0) << compressionAlgoName(algo);
+                read_total += (size_t)nread;
+            }
+            EXPECT_EQ(read_total, total_len) << compressionAlgoName(algo);
+            EXPECT_EQ(memcmp(decoded, payload, total_len), 0)
+                << compressionAlgoName(algo) << " compressible=" << compressible;
+            uint8_t extra = 0;
+            EXPECT_EQ(streamReaderRead(&reader, &extra, 1), 0) << compressionAlgoName(algo);
+            EXPECT_EQ(streamReaderFinish(&reader), C_OK) << compressionAlgoName(algo);
+
+            streamReaderFree(&reader);
+            dynamicBufFree(&db);
+        }
+    }
+
+    zfree(decoded);
+    zfree(payload);
+}
+
 /* ===== Replication push reader and repl-frame policy ===== */
 
 static void fillIncompressible(unsigned char *buf, size_t n, uint32_t seed) {

@@ -3751,6 +3751,7 @@ static void clusterManagerShowNodes(void);
 static void clusterManagerShowClusterInfo(void);
 static int clusterManagerFlushNodeConfig(clusterManagerNode *node, char **err);
 static void clusterManagerWaitForClusterJoin(void);
+static int clusterManagerWaitForExistingNodesToKnowNode(clusterManagerNode *new_node);
 static int clusterManagerCheckCluster(int quiet);
 static void clusterManagerLog(int level, const char *fmt, ...);
 static int clusterManagerIsConfigConsistent(void);
@@ -5652,6 +5653,67 @@ static void clusterManagerWaitForClusterJoin(void) {
         }
     }
     printf("\n");
+}
+
+/* Return 1 if 'node' already lists the node named 'target_name' in its
+ * CLUSTER NODES output without the handshake flag, 0 otherwise. */
+static int clusterManagerNodeKnowsNode(clusterManagerNode *node, char *target_name) {
+    int known = 0;
+    valkeyReply *reply = CLUSTER_MANAGER_COMMAND(node, "CLUSTER NODES");
+    if (reply == NULL || reply->type == VALKEY_REPLY_ERROR) goto cleanup;
+    char *lines = reply->str, *p, *line;
+    while (!known && (p = strstr(lines, "\n")) != NULL) {
+        *p = '\0';
+        line = lines;
+        lines = p + 1;
+        char *name = NULL, *flags = NULL;
+        int i = 0;
+        while ((p = strchr(line, ' ')) != NULL) {
+            *p = '\0';
+            if (i == 0) name = line;
+            else if (i == 2) flags = line;
+            line = p + 1;
+            if (++i == 3) break;
+        }
+        if (i == 3 && name != NULL && flags != NULL && !strcmp(name, target_name) &&
+            strstr(flags, "handshake") == NULL)
+            known = 1;
+    }
+cleanup:
+    if (reply != NULL) freeReplyObject(reply);
+    return known;
+}
+
+/* Wait until every node that was already in the cluster lists the new
+ * node without the handshake flag. clusterManagerWaitForClusterJoin()
+ * only compares slot-owner signatures, and a node without slots does not
+ * appear in those signatures, so it cannot tell whether the existing
+ * nodes know a plain (slotless) new node yet. Bounded: after 60 seconds
+ * the caller reports the timeout instead of printing OK. */
+static int clusterManagerWaitForExistingNodesToKnowNode(clusterManagerNode *new_node) {
+    int attempts = 0;
+    while (1) {
+        int all_known = 1;
+        listIter li;
+        listNode *ln;
+        listRewind(cluster_manager.nodes, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            clusterManagerNode *node = ln->value;
+            if (node == new_node) continue;
+            if (!clusterManagerNodeKnowsNode(node, new_node->name)) {
+                all_known = 0;
+                break;
+            }
+        }
+        if (all_known) return 1;
+        if (++attempts > 60) {
+            clusterManagerLogErr("[ERR] Timed out waiting for the cluster to know the new node.\n");
+            return 0;
+        }
+        printf(".");
+        fflush(stdout);
+        sleep(1);
+    }
 }
 
 /* Load node's cluster configuration by calling "CLUSTER NODES" command.
@@ -7605,10 +7667,26 @@ static int clusterManagerCommandAddNode(int argc, char **argv) {
 
     if (!(success = clusterManagerCheckValkeyReply(new_node, reply, NULL))) goto cleanup;
 
+    /* Wait until the rest of the cluster knows the new node before
+     * reporting success. Without this, the plain add-node path printed
+     * OK as soon as CLUSTER MEET was accepted, while other nodes did
+     * not know the new node yet, so an immediate rebalance or reshard
+     * against it failed. The replica path already waited below. */
+    sleep(1);
+    clusterManagerWaitForClusterJoin();
+
+    /* The join wait compares slot-owner signatures, which a slotless new
+     * node does not appear in. Before reporting success on the plain
+     * path, also check that every existing node actually lists the new
+     * node (without the handshake flag), which is what #6284 reported
+     * missing: an immediate rebalance or reshard found no such node. */
+    if (!primary_node && !clusterManagerWaitForExistingNodesToKnowNode(new_node)) {
+        success = 0;
+        goto cleanup;
+    }
+
     /* Additional configuration is needed if the node is added as a replica. */
     if (primary_node) {
-        sleep(1);
-        clusterManagerWaitForClusterJoin();
         clusterManagerLogInfo(">>> Configure node as replica of %s:%d.\n", primary_node->ip, primary_node->port);
         freeReplyObject(reply);
         reply = CLUSTER_MANAGER_COMMAND(new_node, "CLUSTER REPLICATE %s", primary_node->name);

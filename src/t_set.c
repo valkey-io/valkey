@@ -40,6 +40,33 @@
  * Set Commands
  *----------------------------------------------------------------------------*/
 
+/* Size of a stack buffer for a temporary sds that is only used as a key to
+ * look up the set hashtable. It fits any integer and any member of a listpack
+ * set with the default set-max-listpack-value. Longer strings use the heap. */
+#define SET_LOOKUP_KEY_BUF_SIZE 128
+
+/* A temporary sds used as a hashtable lookup key. If owned is true, addr
+ * was allocated on the heap and must be freed. Otherwise it lives in a buffer
+ * provided by the caller. */
+typedef struct setLookupKey {
+    bool owned;
+    sds addr;
+} setLookupKey;
+
+/* Returns a temporary sds copy of str, to use as a hashtable lookup key. The
+ * set hashtable never keeps the lookup key, so short strings are written into
+ * buf (of size SET_LOOKUP_KEY_BUF_SIZE) to avoid a heap allocation. Release
+ * the key with setLookupKeyFree(). */
+static inline setLookupKey setLookupKeyCreate(char *buf, const char *str, size_t len) {
+    if (sdsReqSize(len, SDS_TYPE_8) <= SET_LOOKUP_KEY_BUF_SIZE)
+        return (setLookupKey){.owned = false, .addr = sdswrite(buf, SET_LOOKUP_KEY_BUF_SIZE, SDS_TYPE_8, str, len)};
+    return (setLookupKey){.owned = true, .addr = sdsnewlen(str, len)};
+}
+
+static inline void setLookupKeyFree(setLookupKey key) {
+    if (key.owned) sdsfree(key.addr);
+}
+
 /* Factory method to return a set that *can* hold "value". When the object has
  * an integer-encodable value, an intset will be returned. Otherwise, a listpack
  * or a regular hash table.
@@ -248,9 +275,11 @@ int setTypeRemoveAux(robj *setobj, char *str, size_t len, int64_t llval, int str
     }
 
     if (setobj->encoding == OBJ_ENCODING_HASHTABLE) {
-        sds sdsval = str_is_sds ? (sds)str : sdsnewlen(str, len);
-        int deleted = hashtableDelete(objectGetVal(setobj), sdsval);
-        if (sdsval != str) sdsfree(sdsval); /* free temp copy */
+        if (str_is_sds) return hashtableDelete(objectGetVal(setobj), (sds)str);
+        char keybuf[SET_LOOKUP_KEY_BUF_SIZE];
+        setLookupKey key = setLookupKeyCreate(keybuf, str, len);
+        int deleted = hashtableDelete(objectGetVal(setobj), key.addr);
+        setLookupKeyFree(key);
         return deleted;
     } else if (setobj->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = objectGetVal(setobj);
@@ -306,9 +335,10 @@ int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_
     } else if (set->encoding == OBJ_ENCODING_HASHTABLE && str_is_sds) {
         return hashtableFind(objectGetVal(set), (sds)str, NULL);
     } else if (set->encoding == OBJ_ENCODING_HASHTABLE) {
-        sds sdsval = sdsnewlen(str, len);
-        int result = hashtableFind(objectGetVal(set), sdsval, NULL);
-        sdsfree(sdsval);
+        char keybuf[SET_LOOKUP_KEY_BUF_SIZE];
+        setLookupKey key = setLookupKeyCreate(keybuf, str, len);
+        int result = hashtableFind(objectGetVal(set), key.addr, NULL);
+        setLookupKeyFree(key);
         return result;
     } else {
         serverPanic("Unknown set encoding");

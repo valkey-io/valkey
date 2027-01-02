@@ -79,6 +79,14 @@ static void moduleUnblockClientOnKey(client *c, robj *key);
 static void releaseBlockedEntry(client *c, dictEntry *de, int remove_key);
 static void unlinkBlockInUseClient(client *c);
 
+/* The value of each key in the dictionary of keys that blockForKeys() blocks a
+ * client on. The dictionary frees it, so the node in it is only ever unlinked
+ * from its list. */
+typedef struct blockedKey {
+    listNode node;      /* The client's node in the db->blocking_keys list of the key. */
+    streamID stream_id; /* XREAD: an entry above this ID serves the client. */
+} blockedKey;
+
 void initClientBlockingState(client *c) {
     if (c->bstate) return;
     c->bstate = zmalloc(sizeof(blockingState));
@@ -86,6 +94,7 @@ void initClientBlockingState(client *c) {
     c->bstate->timeout = 0;
     c->bstate->unblock_on_nokey = 0;
     c->bstate->keys = dictCreate(&objectKeyHeapPointerValueDictType);
+    c->bstate->xread_group = NULL;
     c->bstate->numreplicas = 0;
     c->bstate->numlocal = 0;
     c->bstate->reploffset = 0;
@@ -470,9 +479,14 @@ void handleClientsBlockedOnKeys(void) {
  * for all the 'numkeys' keys as in the 'keys' argument.
  * The client will unblocked as soon as one of the keys in 'keys' value was updated.
  * the parameter unblock_on_nokey can be used to force client to be unblocked even in the case the key
- * is updated to become unavailable, either by type change (override), deletion or swapdb */
-void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeout, int unblock_on_nokey) {
+ * is updated to become unavailable, either by type change (override), deletion or swapdb
+ * For BLOCKED_STREAM, 'ids' has for each key the ID that an entry of the stream must be above
+ * to serve XREAD. XREADGROUP waits above the last ID of its group instead, which the caller
+ * names in c->bstate->xread_group. 'ids' is NULL for the other types. */
+void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeout, int unblock_on_nokey, streamID *ids) {
     dictEntry *db_blocked_entry, *db_blocked_existing_entry, *client_blocked_entry;
+    dictEntry *client_blocked_existing_entry;
+    blockedKey *bk;
     list *l;
     int j;
 
@@ -485,8 +499,11 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeo
     }
 
     for (j = 0; j < numkeys; j++) {
-        /* If the key already exists in the dictionary ignore it. */
-        if (!(client_blocked_entry = dictAddRaw(c->bstate->keys, keys[j], NULL))) {
+        /* If the key already exists in the dictionary ignore it. A stream given
+         * more than once serves the client above the lowest of its IDs. */
+        if (!(client_blocked_entry = dictAddRaw(c->bstate->keys, keys[j], &client_blocked_existing_entry))) {
+            bk = dictGetVal(client_blocked_existing_entry);
+            if (btype == BLOCKED_STREAM && streamCompareID(&ids[j], &bk->stream_id) < 0) bk->stream_id = ids[j];
             continue;
         }
         incrRefCount(keys[j]);
@@ -502,8 +519,11 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeo
         } else {
             l = dictGetVal(db_blocked_existing_entry);
         }
-        listAddNodeTail(l, c);
-        dictSetVal(c->bstate->keys, client_blocked_entry, listLast(l));
+        bk = zmalloc(sizeof(*bk));
+        listInitNode(&bk->node, c);
+        listLinkNodeTail(l, &bk->node);
+        if (btype == BLOCKED_STREAM) bk->stream_id = ids[j];
+        dictSetVal(c->bstate->keys, client_blocked_entry, bk);
 
         /* We need to add the key to blocking_keys_unblock_on_nokey, if the client
          * wants to be awakened if key is deleted (like XREADGROUP) */
@@ -530,6 +550,11 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, mstime_t timeo
 static void unblockClientWaitingData(client *c) {
     dictEntry *de;
     dictIterator *di;
+
+    if (c->bstate->xread_group) {
+        decrRefCount(c->bstate->xread_group);
+        c->bstate->xread_group = NULL;
+    }
 
     if (dictSize(c->bstate->keys) == 0) return;
 
@@ -618,16 +643,16 @@ static void signalKeyAsReadyLogic(serverDb *db, robj *key, int type, int deleted
  */
 static void releaseBlockedEntry(client *c, dictEntry *de, int remove_key) {
     list *l;
-    listNode *pos;
+    blockedKey *bk;
     void *key;
     dictEntry *unblock_on_nokey_entry;
 
     key = dictGetKey(de);
-    pos = dictGetVal(de);
+    bk = dictGetVal(de);
     /* Remove this client from the list of clients waiting for this key. */
     l = dictFetchValue(c->db->blocking_keys, key);
     serverAssertWithInfo(c, key, l != NULL);
-    listUnlinkNode(l, pos);
+    listUnlinkNode(l, &bk->node);
     /* If the list is empty we need to remove it to avoid wasting memory
      * We will also remove the key (if exists) from the blocking_keys_unblock_on_nokey dict.
      * However, in case the list is not empty, we will have to still perform reference accounting
@@ -656,6 +681,24 @@ void signalKeyAsReady(serverDb *db, robj *key, int type) {
 
 void signalDeletedKeyAsReady(serverDb *db, robj *key, int type) {
     signalKeyAsReadyLogic(db, key, type, 1);
+}
+
+/* Return true if re-executing the command of a client blocked on the stream 's'
+ * at 'key' may serve it. XREAD needs an entry above the ID it waits for on the
+ * key, and XREADGROUP one above the last ID of its group, or it only blocks
+ * again. XREADGROUP is also re-executed without its group, to reply with an error. */
+static bool blockedStreamClientMayBeServed(client *c, robj *key, stream *s) {
+    streamID *gt;
+
+    if (c->bstate->xread_group) {
+        streamCG *group = streamLookupCG(s, objectGetVal(c->bstate->xread_group));
+        if (group == NULL) return true;
+        gt = &group->last_id;
+    } else {
+        blockedKey *bk = dictFetchValue(c->bstate->keys, key);
+        gt = &bk->stream_id;
+    }
+    return streamCompareID(&s->last_id, gt) > 0;
 }
 
 /* Helper function for handleClientsBlockedOnKeys(). This function is called
@@ -694,9 +737,15 @@ static void handleClientsBlockedOnKey(readyList *rl) {
              *    regardless of the object type: we don't know what the
              *    module is trying to accomplish right now.
              * 3. In case of XREADGROUP call we will want to unblock on any change in object type
-             *    or in case the key was deleted, since the group is no longer valid. */
+             *    or in case the key was deleted, since the group is no longer valid.
+             * 4. A client blocked on a stream stays blocked while the last ID of the stream
+             *    is not above the ID the client waits for. */
             if ((o != NULL && (receiver->bstate->btype == getBlockedTypeByType(objectGetType(o)))) ||
                 (o != NULL && (receiver->bstate->btype == BLOCKED_MODULE)) || (receiver->bstate->unblock_on_nokey)) {
+                if (receiver->bstate->btype == BLOCKED_STREAM && o != NULL && objectGetType(o) == OBJ_STREAM &&
+                    !blockedStreamClientMayBeServed(receiver, rl->key, objectGetVal(o))) {
+                    continue;
+                }
                 if (receiver->bstate->btype != BLOCKED_MODULE)
                     unblockClientOnKey(receiver, rl->key);
                 else

@@ -1695,6 +1695,76 @@ start_server {
         $rd close
     }
 
+    test {Blocking XREAD is not re-executed by XADD below the ID it waits for} {
+        r del x
+        r XADD x 1-0 f v
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd XREAD BLOCK 0 STREAMS x 5-0
+        wait_for_blocked_clients_count 1
+
+        # A re-executed XREAD looks its streams up again, which keyspace_hits
+        # counts. XADD looks the key up for writing, which is not counted.
+        set hits [s keyspace_hits]
+        r XADD x 2-0 f v
+        assert_equal [s blocked_clients] 1
+        assert_equal [s keyspace_hits] $hits
+
+        r XADD x 6-0 f v
+        assert_equal [$rd read] {{x {{6-0 {f v}}}}}
+    }
+
+    test {Blocking XREAD with same stream name multiple times waits for its lowest ID} {
+        r del x
+        r XADD x 1-0 f v
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd XREAD BLOCK 0 STREAMS x x 5-0 3-0
+        wait_for_blocked_clients_count 1
+
+        r XADD x 4-0 f v
+        assert_equal [$rd read] {{x {{4-0 {f v}}}}}
+    }
+
+    test {XREAD last element blocking is served by a new stream with smaller IDs} {
+        # The last ID of the stream is the one of a deleted entry, so there is
+        # no last element to return and the client blocks.
+        r del x
+        r XADD x 1-0 f v
+        r XADD x 5-0 f v
+        r XDEL x 5-0
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd XREAD BLOCK 0 STREAMS x +
+        wait_for_blocked_clients_count 1
+
+        r del x
+        r XADD x 2-0 f v
+        assert_equal [$rd read] {{x {{2-0 {f v}}}}}
+    }
+
+    test {Blocking XREADGROUP is not re-executed by XADD below the last ID of its group} {
+        # The group has delivered up to 5-0, so '>' waits for an entry above it.
+        r del x
+        r XADD x 1-0 f v
+        r XGROUP CREATE x g 5-0
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd XREADGROUP GROUP g c BLOCK 0 STREAMS x >
+        wait_for_blocked_clients_count 1
+
+        # A re-executed XREADGROUP looks its streams up again, which
+        # keyspace_hits counts. XADD looks the key up for writing, which is
+        # not counted.
+        set hits [s keyspace_hits]
+        r XADD x 2-0 f v
+        assert_equal [s blocked_clients] 1
+        assert_equal [s keyspace_hits] $hits
+
+        r XADD x 6-0 f v
+        assert_equal [$rd read] {{x {{6-0 {f v}}}}}
+    }
+
     test {XADD streamID edge} {
         r del x
         r XADD x 2577343934890-18446744073709551615 f v ;# we need the timestamp to be in the future

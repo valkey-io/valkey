@@ -2659,9 +2659,20 @@ void xreadCommand(client *c) {
                 robj *argv_streamid = createObjectFromStreamID(&ids[id_idx]);
                 rewriteClientCommandArgument(c, arg_idx, argv_streamid);
                 decrRefCount(argv_streamid);
+            } else if (strcmp(objectGetVal(c->argv[arg_idx]), "+") == 0) {
+                /* '+' stays, and is resolved again from the stream when the
+                 * command is re-processed, so there is no ID to wait above. */
+                ids[id_idx].ms = 0;
+                ids[id_idx].seq = 0;
             }
         }
-        blockForKeys(c, BLOCKED_STREAM, c->argv + streams_arg, streams_count, timeout, xreadgroup);
+        blockForKeys(c, BLOCKED_STREAM, c->argv + streams_arg, streams_count, timeout, xreadgroup, ids);
+        /* A key that becomes ready is checked against the last ID of the
+         * group before the command is re-processed. */
+        if (groupname) {
+            incrRefCount(groupname);
+            c->bstate->xread_group = groupname;
+        }
         goto cleanup;
     }
 

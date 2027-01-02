@@ -638,6 +638,22 @@ start_server {
         assert_equal [s total_error_replies] 1
     }
 
+    test {XADD can unblock XREADGROUP after XGROUP SETID moved the last ID of its group back} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XGROUP CREATE mystream mygroup 5-0
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd XREADGROUP GROUP mygroup Alice BLOCK 0 STREAMS mystream ">"
+        wait_for_blocked_clients_count 1
+
+        # 4-0 is below the last ID the group had when the client blocked, and
+        # above the one it has when the entry is added.
+        r XGROUP SETID mystream mygroup 3-0
+        r XADD mystream 4-0 f v
+        assert_equal [$rd read] {{mystream {{4-0 {f v}}}}}
+    }
+
     test {RENAME can unblock XREADGROUP with data} {
         r del mystream{t}
         r XGROUP CREATE mystream{t} mygroup $ MKSTREAM

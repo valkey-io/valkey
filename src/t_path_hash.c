@@ -293,6 +293,7 @@ void phsetCommand(client *c) {
     if (payload == NULL) {
         payload = pathHashCreatePayload(path_hash, c->argv[2]);
     }
+    hashTypeTryConversion(payload, c->argv, fields_index, c->argc - 1);
     for (long i = 0; i < numfields; i++)
         pathHashSetField(path_hash, payload, c->argv[fields_index + i * 2], c->argv[fields_index + i * 2 + 1]);
 
@@ -326,6 +327,7 @@ void phmsetCommand(client *c) {
         if (payload == NULL) {
             payload = pathHashCreatePayload(path_hash, c->argv[argpos]);
         }
+        hashTypeTryConversion(payload, c->argv, fields_index, fields_index + numfields * 2 - 1);
         for (long long i = 0; i < numfields; i++)
             pathHashSetField(path_hash, payload, c->argv[fields_index + i * 2], c->argv[fields_index + i * 2 + 1]);
         argpos = fields_index + numfields * 2;

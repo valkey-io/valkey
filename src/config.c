@@ -1555,12 +1555,24 @@ static void rewriteConfigAclOption(struct rewriteConfigState *state, const char 
     raxSeek(&ri, "^", NULL, 0);
     while (raxNext(&ri)) {
         user *u = ri.data;
-        sds line = sdscatfmt(sdsempty(), "%s ", directive);
-        line = sdscatsds(line, u->name);
-        line = sdscatlen(line, " ", 1);
         robj *descr = ACLDescribeUser(u);
-        line = sdscatsds(line, objectGetVal(descr));
+        sds rules = sdscatfmt(sdsdup(u->name), " %S", objectGetVal(descr));
         decrRefCount(descr);
+
+        int count;
+        sds *tokens = sdssplitlen(rules, sdslen(rules), " ", 1, &count);
+        sds line = sdsnew(directive);
+        int past_patterns = 0;
+        for (int i = 0; i < count; i++) {
+            line = sdscatlen(line, " ", 1);
+            if (i > 0 && (tokens[i][0] == '+' || tokens[i][0] == '-' || tokens[i][0] == '(')) past_patterns = 1;
+            if (!past_patterns && (strchr(tokens[i], '"') || strchr(tokens[i], '\'')))
+                line = sdscatrepr(line, tokens[i], sdslen(tokens[i]));
+            else
+                line = sdscatsds(line, tokens[i]);
+        }
+        sdsfreesplitres(tokens, count);
+        sdsfree(rules);
         rewriteConfigRewriteLine(state, directive, line, 1);
     }
     raxStop(&ri);

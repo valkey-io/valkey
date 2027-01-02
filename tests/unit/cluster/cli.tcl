@@ -523,6 +523,11 @@ start_multiple_servers 3 [list overrides $base_conf] {
                                     --cluster-pipeline 25 \
                                     --cluster-slots 1
             }
+
+            # Resharding returns before cluster gossip has settled. Wait for
+            # the nodes to agree and be healthy before the next operation.
+            wait_for_cluster_propagation
+            wait_for_cluster_state ok
         }
     }
 

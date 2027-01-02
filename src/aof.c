@@ -4189,6 +4189,7 @@ int rewriteAppendOnlyFileBackground(void) {
     if (dirCreateIfMissing(server.aof_dirname) == -1) {
         serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
         server.aof_lastbgrewrite_status = C_ERR;
+        server.stat_aofrw_consecutive_failures++;
         return C_ERR;
     }
 
@@ -4205,6 +4206,7 @@ int rewriteAppendOnlyFileBackground(void) {
     }
     if (openNewIncrAofForAppend() != C_OK) {
         server.aof_lastbgrewrite_status = C_ERR;
+        server.stat_aofrw_consecutive_failures++;
         return C_ERR;
     }
 
@@ -4255,6 +4257,7 @@ int rewriteAppendOnlyFileBackground(void) {
         /* Parent */
         if (childpid == -1) {
             server.aof_lastbgrewrite_status = C_ERR;
+            server.stat_aofrw_consecutive_failures++;
             serverLog(LL_WARNING, "Can't rewrite append only file in background: fork: %s", strerror(errno));
             return C_ERR;
         }

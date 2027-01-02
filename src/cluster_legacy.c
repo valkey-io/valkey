@@ -7335,6 +7335,13 @@ void clusterBeforeSleep(void) {
         }
     }
 
+    /* Failover promotion above may schedule slot import cleanup; pick it up in
+     * the same pass before serving clients. */
+    if (server.cluster->todo_before_sleep & CLUSTER_TODO_HANDLE_SLOT_MIGRATION) {
+        flags |= CLUSTER_TODO_HANDLE_SLOT_MIGRATION;
+        server.cluster->todo_before_sleep &= ~CLUSTER_TODO_HANDLE_SLOT_MIGRATION;
+    }
+
     if (flags & CLUSTER_TODO_HANDLE_SLOT_MIGRATION) {
         clusterSlotMigrationCron();
     }

@@ -1830,6 +1830,43 @@ void clusterHandleServerShutdown(bool auto_failover) {
 #endif /* __sun */
 }
 
+/* Record a reset replica's flush as FUNCTION FLUSH and FLUSHALL, so an AOF
+ * restart or a partial sync also ends up empty. Call it after the flush and the
+ * replid shift. The callers do not propagate the cluster command itself. */
+static void clusterPropagateReplicaFlush(void) {
+    robj *argv[2];
+    /* The flush is this node's own data change: record it even for a module call without '!'. */
+    int prev_replication_allowed = server.replication_allowed;
+    server.replication_allowed = 1;
+
+    argv[0] = createStringObject("FUNCTION", 8);
+    argv[1] = createStringObject("FLUSH", 5);
+    alsoPropagate(0, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    decrRefCount(argv[0]);
+    decrRefCount(argv[1]);
+
+    argv[0] = createStringObject("FLUSHALL", 8);
+    alsoPropagate(0, argv, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    decrRefCount(argv[0]);
+    server.replication_allowed = prev_replication_allowed;
+}
+
+/* The replica's flush propagates, so it waits for a replication pause to end;
+ * a command that cannot be postponed is refused. Returns 1 if not run now. */
+static int clusterPostponeReplicaFlushIfPaused(client *c, const char *cmdname) {
+    /* Nothing propagates while loading, and a pause set by this transaction allows it. */
+    if (!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction || server.loading) return 0;
+    /* A postponed module client is never run again (processUnblockedClients). */
+    if (c->flag.deny_blocking || c->flag.module) {
+        addReplyErrorFormat(c, "%s can't be postponed while client writes are paused", cmdname);
+        return 1;
+    }
+    /* Postponed inside call(): a CommandResult callback that unpauses here drops it. */
+    c->flag.pending_command = 1;
+    blockPostponeClient(c);
+    return 1;
+}
+
 /* Reset a node performing a soft or hard reset:
  *
  * 1) All other nodes are forgotten.
@@ -1913,6 +1950,7 @@ void clusterReset(int hard) {
     if (nodeIsReplica(myself)) {
         clusterSetNodeAsPrimary(myself);
         flushAllDataAndResetRDB(server.lazyfree_lazy_user_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
+        clusterPropagateReplicaFlush();
     }
 
     /* Make sure to persist the new config and update the state. */
@@ -9148,11 +9186,14 @@ int clusterCommandSpecial(client *c) {
                 addReply(c, shared.ok);
                 return 1;
             }
+            if (clusterPostponeReplicaFlushIfPaused(c, "CLUSTER REPLICATE NO ONE")) return 1;
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
+            preventCommandPropagation(c);
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
+            clusterPropagateReplicaFlush();
             verifyClusterConfigWithData();
             clusterCloseAllSlots();
             resetManualFailover();
@@ -9351,9 +9392,11 @@ int clusterCommandSpecial(client *c) {
                              "master nodes containing keys");
             return 1;
         }
+        if (clusterNodeIsReplica(myself) && clusterPostponeReplicaFlushIfPaused(c, "CLUSTER RESET")) return 1;
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
         serverLog(LL_NOTICE, "Cluster reset (user request from '%s').", client);
         sdsfree(client);
+        preventCommandPropagation(c);
         clusterReset(hard);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "links") && c->argc == 2) {

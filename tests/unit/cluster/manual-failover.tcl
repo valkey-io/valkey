@@ -779,3 +779,41 @@ start_cluster 3 2 {tags {external:skip cluster}} {
     }
 }
 }
+
+# CLUSTER RESET sent to a primary with keys during a manual failover's write
+# pause must be refused at once, not held until the failover demotes the node.
+
+start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly no save "" cluster-manual-failover-timeout 20000}} {
+    test "CLUSTER RESET on a primary with keys during a manual failover is refused" {
+        R 0 set foo bar
+        wait_for_ofs_sync [Rn 0] [Rn 1]
+        set r0id [R 0 cluster myid]
+        # Hold the failover: the replica drops every bus packet.
+        R 1 debug drop-cluster-packet-filter -2
+        R 1 cluster failover
+        wait_for_condition 50 100 {
+            [string match "*paused_actions:write*" [R 0 info clients]]
+        } else {
+            fail "primary not paused by the manual failover"
+        }
+        set rd [valkey_deferring_client 0]
+        test_defer {$rd close}
+        $rd cluster reset
+        # Read the reply while the failover is still held, so R0 is still a primary.
+        wait_for_condition 50 100 {
+            [string match "*cmdstat_cluster|reset:*failed_calls=1*" [R 0 info commandstats]]
+        } else {
+            fail "CLUSTER RESET was held by the manual failover's pause"
+        }
+        catch {$rd read} reply
+        assert_match {*can't be called with master nodes containing keys*} $reply
+        R 1 debug drop-cluster-packet-filter -1
+        R 1 debug clusterlink kill all $r0id
+        wait_for_condition 300 100 {
+            [s -1 role] eq "master" && [s 0 role] eq "slave"
+        } else {
+            fail "manual failover did not complete"
+        }
+        assert_equal 1 [R 0 dbsize]
+    }
+}

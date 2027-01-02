@@ -2200,6 +2200,46 @@ start_server_and_kill_it [list "dir" $inband_path "rdb-version-check" "relaxed"]
     }
 }
 
+# Append RDB-encoded content (with its opcode or type byte) to an RDB file, before
+# the EOF opcode. The checksum is set to zero, which disables CRC validation.
+proc rdb_append {path content} {
+    set fd [open $path rb]
+    fconfigure $fd -translation binary
+    set data [read $fd]
+    close $fd
+    binary scan [string index $data end-8] c eof_byte
+    if {($eof_byte & 0xff) != 0xff} {
+        error "Expected RDB EOF opcode 0xFF before checksum"
+    }
+    set fd [open $path wb]
+    fconfigure $fd -translation binary
+    puts -nonewline $fd "[string range $data 0 end-9]$content\xFF\x00\x00\x00\x00\x00\x00\x00\x00"
+    close $fd
+}
+
+# An RDB inline (0xF2) opcode runs its command through an ACL-free fake client,
+# so a replica must refuse an RDB carrying CLUSTER RESET or CLUSTER REPLICATE,
+# as it refuses other admin commands that are not replicable writes.
+
+foreach {::bh_name ::bh_inline} [list \
+    {CLUSTER RESET HARD} "\xF2*3\r\n\$7\r\nCLUSTER\r\n\$5\r\nRESET\r\n\$4\r\nHARD\r\n" \
+    {CLUSTER REPLICATE NO ONE} "\xF2*4\r\n\$7\r\nCLUSTER\r\n\$9\r\nREPLICATE\r\n\$2\r\nNO\r\n\$3\r\nONE\r\n" \
+] {
+    start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly no save "" rdb-version-check relaxed crash-memcheck-enabled no}} {
+        test "A replica refuses an RDB whose inline opcode carries $::bh_name" {
+            R 0 set foo bar
+            wait_for_ofs_sync [Rn 0] [Rn 1]
+            R 1 save
+            rdb_append [file join [lindex [R 1 config get dir] 1] [lindex [R 1 config get dbfilename] 1]] $::bh_inline
+            set loglines [count_log_lines -1]
+            assert_error {*Error trying to load the RDB*} {R 1 debug reload nosave}
+            verify_log_message -1 {*not a replicable write*} $loglines
+            assert_equal slave [s -1 role]
+            assert_equal 1 [R 1 dbsize]
+        }
+    }
+}
+
 set foreign_update_path [tmpdir "server.rdb-foreign-update-opcode"]
 start_server [list overrides [list dir $foreign_update_path] keep_persistence true] {
     r set existing value

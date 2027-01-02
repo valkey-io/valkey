@@ -156,6 +156,7 @@ start_server {tags {"tracking network logreqres:skip"}} {
     test {Tracking NOLOOP mode in BCAST mode with multiple writers in one tick} {
         r CLIENT TRACKING off
         r DEL bcastmw:k{t} bcastmw:list{t}
+        test_defer {r DEL bcastmw:k{t} bcastmw:list{t}}
 
         set c1 [valkey_deferring_client]
         set c2 [valkey_deferring_client]

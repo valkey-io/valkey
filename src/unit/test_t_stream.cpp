@@ -165,3 +165,39 @@ TEST_F(StreamIdTest, TestStreamIDLexicographicOrdering) {
 
     ASSERT_LT(memcmp(buf_c, buf_d, 16), 0);
 }
+
+class StreamIteratorTest : public ::testing::Test {};
+
+/* A reverse iteration starts from the last node whose key is <= the end of the
+ * range. When there is no such node, no entry is in range, and the iterator
+ * must start at EOF. Starting from the last node would make it walk the whole
+ * stream to find nothing. */
+TEST_F(StreamIteratorTest, TestReverseStartWithEndBeforeFirstNode) {
+    stream *s = streamNew();
+    streamID first = {10, 1};
+    robj *argv[2] = {createStringObject("f", 1), createStringObject("v", 1)};
+    ASSERT_EQ(streamAppendItem(s, argv, 1, NULL, &first, 1), C_OK);
+    decrRefCount(argv[0]);
+    decrRefCount(argv[1]);
+
+    streamIterator si;
+    streamID id;
+    int64_t numfields;
+    streamID before[2] = {{10, 0}, {0, 0}};
+    for (int i = 0; i < 2; i++) {
+        streamIteratorStart(&si, s, NULL, &before[i], 1);
+        EXPECT_TRUE(raxEOF(&si.ri));
+        EXPECT_EQ(streamIteratorGetID(&si, &id, &numfields), 0);
+        streamIteratorStop(&si);
+    }
+
+    /* Control: an end equal to the key of the node starts from that node. */
+    streamIteratorStart(&si, s, NULL, &first, 1);
+    EXPECT_FALSE(raxEOF(&si.ri));
+    EXPECT_EQ(streamIteratorGetID(&si, &id, &numfields), 1);
+    EXPECT_EQ(id.ms, first.ms);
+    EXPECT_EQ(id.seq, first.seq);
+    streamIteratorStop(&si);
+
+    freeStream(s);
+}

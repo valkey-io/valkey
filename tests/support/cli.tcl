@@ -41,3 +41,26 @@ proc valkeycli_exec {level args} {
 
     return $ret
 }
+
+# Run a CLI command with a deadline, preserving nonzero exit status and output.
+proc valkeycli_exec_with_timeout {timeout args} {
+    set fd [open [list | $::VALKEY_CLI_BIN {*}$args 2>@1] r]
+    fconfigure $fd -blocking 0
+    set deadline [expr {[clock milliseconds] + $timeout}]
+    set output ""
+    while {1} {
+        append output [read $fd]
+        if {[eof $fd]} {break}
+        if {[clock milliseconds] >= $deadline} {
+            foreach child [pid $fd] {catch {exec /bin/kill -KILL $child}}
+            catch {close $fd}
+            error "valkey-cli exceeded its ${timeout}ms deadline"
+        }
+        after 10
+    }
+    fconfigure $fd -blocking 1
+    if {[catch {close $fd} err options]} {
+        return -options $options "$output$err"
+    }
+    return [string trimright $output "\n"]
+}

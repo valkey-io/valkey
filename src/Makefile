@@ -295,6 +295,21 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
+# Use the jemalloc installed on the system instead of the one in deps. It
+# exports its API without the je_ prefix, and JEMALLOC_NO_DEMANGLE keeps the
+# je_* names the code uses defined as aliases of that API.
+ifeq ($(MALLOC),system-jemalloc)
+	LIBJEMALLOC_CFLAGS=
+	LIBJEMALLOC_LIBS=-ljemalloc
+	LIBJEMALLOC_PKGCONFIG := $(shell $(PKG_CONFIG) --exists jemalloc && echo $$?)
+ifeq ($(LIBJEMALLOC_PKGCONFIG),0)
+	LIBJEMALLOC_CFLAGS := $(shell $(PKG_CONFIG) --cflags jemalloc)
+	LIBJEMALLOC_LIBS := $(shell $(PKG_CONFIG) --libs jemalloc)
+endif
+	FINAL_CFLAGS+= -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE $(LIBJEMALLOC_CFLAGS)
+	FINAL_LIBS := $(LIBJEMALLOC_LIBS) $(FINAL_LIBS)
+endif
+
 ifeq ($(USE_LTTNG),yes)
 	FINAL_CFLAGS+=-DUSE_LTTNG
 	FINAL_LIBS += -llttng-ust

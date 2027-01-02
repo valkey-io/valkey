@@ -318,6 +318,113 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
     }
 
+    test {Output buffer limits of 4 GiB and above are not truncated} {
+        set old_min_size [lindex [r config get min-string-size-avoid-copy-reply] 1]
+        set old_min_threads [lindex [r config get min-io-threads-avoid-copy-reply] 1]
+        set old_limit [lindex [r config get client-output-buffer-limit] 1]
+        set rd {}
+        with_cleanup {
+            # Plain replies: copy avoidance off.
+            r config set min-string-size-avoid-copy-reply 0
+            r config set min-io-threads-avoid-copy-reply 0
+            # 8 GiB is 0 in 32 bits. A truncated limit is exceeded by any client
+            # that reaches the check.
+            r config set client-output-buffer-limit {normal 8589934592 0 0}
+            set value [string repeat t [expr 1024*1024]]
+            r set big_limit_key $value
+            set rd [valkey_deferring_client]
+            $rd get big_limit_key
+            set disconnected [catch {$rd read} reply]
+            assert_equal 0 $disconnected
+            assert_equal $value $reply
+        } {
+            if {$rd ne {}} {$rd close}
+            r del big_limit_key
+            r config set client-output-buffer-limit $old_limit
+            r config set min-string-size-avoid-copy-reply $old_min_size
+            r config set min-io-threads-avoid-copy-reply $old_min_threads
+        }
+    }
+
+    test {Copy avoidance counts logical replies beyond 4 GiB} {
+        set old_copy_threads [lindex [r config get min-io-threads-avoid-copy-reply] 1]
+        set old_threads [lindex [r config get io-threads] 1]
+        set old_limit [lindex [r config get client-output-buffer-limit] 1]
+        set rd {}
+        with_cleanup {
+            r config set min-io-threads-avoid-copy-reply 1
+            r config set io-threads 1
+            # The limit is 6 GiB, which is 2 GiB in 32 bits. The logical reply
+            # below is about 8.6 GiB. A 32-bit count of it wraps twice, to about
+            # 0.6 GiB, and stays under the limit, also under a truncated one.
+            r config set client-output-buffer-limit {normal 6442450944 0 0}
+            r set wide_reply_key [string repeat l [expr 16*1024*1024]]
+            # Create the client right before the request. A new client has a
+            # 16 KiB reply buffer, which holds all the references below, and
+            # references are counted when their buffer is written.
+            set rd [valkey_deferring_client]
+            $rd client id
+            set client_id [$rd read]
+            set closures [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
+            # 550 references to one 16 MiB value: about 8.6 GiB logical, while
+            # the encoded references take a few KiB.
+            $rd mget {*}[lrepeat 550 wide_reply_key]
+            $rd flush
+            wait_for_condition 50 100 {
+                [get_field_in_client_list $client_id [r client list] id] eq ""
+            } else {
+                fail "Logical reply above the limit escaped the output-buffer hard limit"
+            }
+            assert_equal [expr {$closures + 1}] [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
+        } {
+            if {$rd ne {}} {$rd close}
+            r del wide_reply_key
+            r config set client-output-buffer-limit $old_limit
+            r config set io-threads $old_threads
+            r config set min-io-threads-avoid-copy-reply $old_copy_threads
+        }
+    }
+
+    test {Unlogged output accounting saturates logical replies beyond 4 GiB} {
+        set old_logging [lindex [r config get commandlog-reply-larger-than] 1]
+        set old_threads [lindex [r config get io-threads] 1]
+        set old_copy_threads [lindex [r config get min-io-threads-avoid-copy-reply] 1]
+        set old_limit [lindex [r config get client-output-buffer-limit] 1]
+        set rd {}
+        with_cleanup {
+            r config set commandlog-reply-larger-than -1
+            r config set client-output-buffer-limit {normal 0 0 0}
+            r config set min-io-threads-avoid-copy-reply 1
+            r config set io-threads 1
+            set value_length [expr {16*1024*1024}]
+            r set demand_wide_key [string repeat w $value_length]
+            # A new client, for the same reason as in the test above.
+            set rd [valkey_deferring_client]
+            $rd client id
+            set client_id [$rd read]
+            $rd mget {*}[lrepeat 300 demand_wide_key]
+            $rd flush
+            set logical [expr {300*($value_length + [string length $value_length] + 5)}]
+            set minimum $logical
+            if {[s arch_bits] == 32} {set minimum 4294967295}
+            wait_for_condition 50 100 {
+                [get_field_in_client_list $client_id [r client list] omem] >= $minimum
+            } else {
+                fail "Logical output size wrapped before its size_t view"
+            }
+            if {[s arch_bits] == 32} {
+                assert_equal 4294967295 [get_field_in_client_list $client_id [r client list] omem]
+            }
+        } {
+            if {$rd ne {}} {$rd close}
+            r del demand_wide_key
+            r config set client-output-buffer-limit $old_limit
+            r config set commandlog-reply-larger-than $old_logging
+            r config set io-threads $old_threads
+            r config set min-io-threads-avoid-copy-reply $old_copy_threads
+        }
+    }
+
     test {Copy avoidance obuf tracking with IO threads} {
         # Enable copy avoidance and IO threads
         r config set min-io-threads-avoid-copy-reply 1

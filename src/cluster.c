@@ -329,10 +329,17 @@ typedef struct migrateCachedSocket {
     connection *conn;
     long last_dbid;
     time_t last_use_time;
+    bool authenticated; /* The target accepted an AUTH on this socket. */
 } migrateCachedSocket;
 
 /* Return a migrateCachedSocket containing a TCP socket connected with the
  * target instance, possibly returning a cached one.
+ *
+ * A cached socket the target accepted an AUTH on stays logged in. It is
+ * returned only if 'auth' is true, which means that the caller sends its own
+ * AUTH before any other command. Otherwise it is closed and replaced by a new
+ * connection, so that a MIGRATE without credentials never uses the login of
+ * another one.
  *
  * This function is responsible of sending errors to the client if a
  * connection can't be established. In this case -1 is returned.
@@ -342,7 +349,7 @@ typedef struct migrateCachedSocket {
  * If the caller detects an error while using the socket, migrateCloseSocket()
  * should be called so that the connection will be created from scratch
  * the next time. */
-migrateCachedSocket *migrateGetSocket(client *c, robj *host, robj *port, long timeout) {
+migrateCachedSocket *migrateGetSocket(client *c, robj *host, robj *port, long timeout, bool auth) {
     connection *conn;
     sds name = sdsempty();
     migrateCachedSocket *cs;
@@ -352,6 +359,13 @@ migrateCachedSocket *migrateGetSocket(client *c, robj *host, robj *port, long ti
     name = sdscatlen(name, ":", 1);
     name = sdscatlen(name, objectGetVal(port), sdslen(objectGetVal(port)));
     cs = dictFetchValue(server.migrate_cached_sockets, name);
+    if (cs && cs->authenticated && !auth) {
+        /* Logged in on the target, and the caller does not authenticate. */
+        connClose(cs->conn);
+        zfree(cs);
+        dictDelete(server.migrate_cached_sockets, name);
+        cs = NULL;
+    }
     if (cs) {
         sdsfree(name);
         cs->last_use_time = server.unixtime;
@@ -385,6 +399,7 @@ migrateCachedSocket *migrateGetSocket(client *c, robj *host, robj *port, long ti
 
     cs->last_dbid = -1;
     cs->last_use_time = server.unixtime;
+    cs->authenticated = false;
     dictAdd(server.migrate_cached_sockets, name, cs);
     return cs;
 }
@@ -535,7 +550,7 @@ try_again:
     write_error = 0;
 
     /* Connect */
-    cs = migrateGetSocket(c, c->argv[1], c->argv[2], timeout);
+    cs = migrateGetSocket(c, c->argv[1], c->argv[2], timeout, password != NULL);
     if (cs == NULL) {
         zfree(ov);
         zfree(kv);
@@ -546,6 +561,7 @@ try_again:
 
     /* Authentication */
     if (password) {
+        char buf0[1024]; /* Auth reply. */
         int arity = username ? 3 : 2;
         serverAssertWithInfo(c, NULL, rioWriteBulkCount(&cmd, '*', arity));
         serverAssertWithInfo(c, NULL, rioWriteBulkString(&cmd, "AUTH", 4));
@@ -553,6 +569,30 @@ try_again:
             serverAssertWithInfo(c, NULL, rioWriteBulkString(&cmd, username, sdslen(username)));
         }
         serverAssertWithInfo(c, NULL, rioWriteBulkString(&cmd, password, sdslen(password)));
+
+        /* AUTH is not sent together with the other commands: a refused AUTH
+         * leaves a cached socket with the login it had, so the target would
+         * still run what follows it. Wait for the reply first. */
+        sds auth = cmd.io.buffer.ptr;
+        errno = 0;
+        if (connSyncWrite(cs->conn, auth, sdslen(auth), timeout) != (ssize_t)sdslen(auth)) {
+            write_error = 1;
+            goto socket_err;
+        }
+        if (connSyncReadLine(cs->conn, buf0, sizeof(buf0), timeout) <= 0) goto socket_err;
+        if (buf0[0] == '-') {
+            addReplyErrorFormat(c, "Target instance replied with error: %s", buf0 + 1);
+            migrateCloseSocket(c->argv[1], c->argv[2]);
+            sdsfree(cmd.io.buffer.ptr);
+            zfree(ov);
+            zfree(kv);
+            return;
+        }
+        cs->authenticated = true;
+
+        /* The other commands start from an empty buffer. */
+        sdsfree(cmd.io.buffer.ptr);
+        rioInitWithBuffer(&cmd, sdsempty());
     }
 
     /* Send the SELECT command if the current DB is not already selected. */
@@ -629,12 +669,8 @@ try_again:
         }
     }
 
-    char buf0[1024]; /* Auth reply. */
     char buf1[1024]; /* Select reply. */
     char buf2[1024]; /* Restore reply. */
-
-    /* Read the AUTH reply if needed. */
-    if (password && connSyncReadLine(cs->conn, buf0, sizeof(buf0), timeout) <= 0) goto socket_err;
 
     /* Read the SELECT reply if needed. */
     if (select && connSyncReadLine(cs->conn, buf1, sizeof(buf1), timeout) <= 0) goto socket_err;
@@ -655,14 +691,12 @@ try_again:
             socket_error = 1;
             break;
         }
-        if ((password && buf0[0] == '-') || (select && buf1[0] == '-') || buf2[0] == '-') {
+        if ((select && buf1[0] == '-') || buf2[0] == '-') {
             /* On error assume that last_dbid is no longer valid. */
             if (!error_from_target) {
                 cs->last_dbid = -1;
                 char *errbuf;
-                if (password && buf0[0] == '-')
-                    errbuf = buf0;
-                else if (select && buf1[0] == '-')
+                if (select && buf1[0] == '-')
                     errbuf = buf1;
                 else
                     errbuf = buf2;

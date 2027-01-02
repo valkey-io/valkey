@@ -1,4 +1,6 @@
-start_cluster 5 5 {tags {external:skip cluster}} {
+# No test here needs failure detection. A longer node timeout keeps a slow
+# runner from making a node think it is in a minority partition.
+start_cluster 5 5 {tags {external:skip cluster} overrides {cluster-node-timeout 15000}} {
 
 test "Cluster should start ok" {
     wait_for_cluster_state ok

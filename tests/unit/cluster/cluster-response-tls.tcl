@@ -110,10 +110,12 @@ proc cluster_response_tls {tls_cluster} {
 }
 
 if {$::tls} {
-    start_cluster 3 3 {tags {external:skip cluster tls} overrides {tls-cluster yes tls-replication yes}} {      
+    # No test here needs failure detection. A longer node timeout keeps a slow
+    # runner from making a node think it is in a minority partition.
+    start_cluster 3 3 {tags {external:skip cluster tls} overrides {tls-cluster yes tls-replication yes cluster-node-timeout 15000}} {
         cluster_response_tls yes
     }
-    start_cluster 3 3 {tags {external:skip cluster tls} overrides {tls-cluster no tls-replication no}} {
+    start_cluster 3 3 {tags {external:skip cluster tls} overrides {tls-cluster no tls-replication no cluster-node-timeout 15000}} {
         cluster_response_tls no
     }
 }

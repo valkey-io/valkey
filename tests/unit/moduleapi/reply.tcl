@@ -151,6 +151,14 @@ start_server {tags {"modules"}} {
         assert_equal PONG [r ping]
     }
 
+    test "RM_ReplyWithString: echoing a shrunken big argument after a larger one" {
+        set big [string repeat A 200000]
+        set small [string repeat B 40000]
+        assert_equal $big [r rw.string $big]
+        assert_equal $small [r rw.string $small]
+        assert_equal PONG [r ping]
+    }
+
     test "Unload the module - replywith" {
         assert_equal {OK} [r module unload replywith]
     }

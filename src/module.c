@@ -1100,24 +1100,25 @@ void ValkeyModuleCommandDispatcher(client *c) {
     ValkeyModuleCtx ctx;
     moduleCreateContext(&ctx, cp->module, VALKEYMODULE_CTX_COMMAND);
 
-    ctx.client = c;
-    cp->func(&ctx, (void **)c->argv, c->argc);
-    moduleFreeContext(&ctx);
-
     /* In some cases parseMultibulkBuffer uses sdsMakeRoomFor to
      * expand the query buffer, and in order to avoid a big object copy
      * the query buffer SDS may be used directly as the SDS string backing
      * the client argument vectors: sometimes this will result in the SDS
      * string having unused space at the end. Later if a module takes ownership
-     * of the RedisString, such space will be wasted forever. Inside the
+     * of the ValkeyModuleString, such space will be wasted forever. Inside the
      * server core this is not a problem because tryObjectEncoding() is called
-     * before storing strings in the key space. Here we need to do it
-     * for the module. */
+     * before storing strings in the key space. Here we trim unshared arguments
+     * before invoking the module command so any reply copy-avoidance reference
+     * (bulkStrRef.str) or background thread holding a retained argument sees
+     * the final SDS allocation instead of a pointer invalidated by a
+     * post-command reallocation. */
     for (int i = 0; i < c->argc; i++) {
-        /* Only do the work if the module took ownership of the object:
-         * in that case the refcount is no longer 1. */
-        if (c->argv[i]->refcount > 1) trimStringObjectIfNeeded(c->argv[i], 0);
+        if (c->argv[i]->refcount == 1) trimStringObjectIfNeeded(c->argv[i], 0);
     }
+
+    ctx.client = c;
+    cp->func(&ctx, (void **)c->argv, c->argc);
+    moduleFreeContext(&ctx);
 }
 
 /* This function returns the list of keys, with the same interface as the
@@ -3200,18 +3201,14 @@ int VM_StringAppendBuffer(ValkeyModuleCtx *ctx, ValkeyModuleString *str, const c
  *
  * This operation is *not thread safe* and should only be called when
  * no concurrent access to the string is guaranteed. Using it for an argv
- * string in a module command before the string is potentially available
- * to other threads is generally safe.
+ * string in a module command before the string has been used in a reply,
+ * retained, or exposed to other threads is generally safe.
  *
- * Currently, the server may also automatically trim retained strings when a
- * module command returns. However, doing this explicitly should still be
- * a preferred option:
- *
- * 1. Future versions of the server may abandon auto-trimming.
- * 2. Auto-trimming as currently implemented is *not thread safe*.
- *    A background thread manipulating a recently retained string may end up
- *    in a race condition with the auto-trim, which could result with
- *    data corruption.
+ * Currently, the server also automatically trims unshared (refcount == 1)
+ * argv strings before invoking the module command. However, calling this
+ * explicitly when trimming smaller values or newly constructed strings
+ * remains useful, as future versions of the server may change or abandon
+ * auto-trimming.
  */
 void VM_TrimStringAllocation(ValkeyModuleString *str) {
     if (!str) return;

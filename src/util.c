@@ -291,6 +291,11 @@ unsigned long long memtoull(const char *p, int *err) {
         if (err) *err = 1;
         return 0;
     }
+    /* Reject values that would wrap around once the unit is applied. */
+    if (val > ULLONG_MAX / mul) {
+        if (err) *err = 1;
+        return 0;
+    }
     return val * mul;
 }
 

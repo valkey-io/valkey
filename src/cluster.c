@@ -1481,6 +1481,9 @@ void addNodeToNodeReply(client *c, clusterNode *node) {
         length++;
     }
 
+    int rdma_port;
+    const char *rdma_ip = clusterNodeRdmaIp(node, &rdma_port);
+    if (rdma_ip) length += 2;
     addReplyMapLen(c, length);
 
     if (server.cluster_preferred_endpoint_type != CLUSTER_ENDPOINT_TYPE_IP) {
@@ -1499,6 +1502,13 @@ void addNodeToNodeReply(client *c, clusterNode *node) {
         addReplyBulkCString(c, "availability-zone");
         addReplyBulkCString(c, node->availability_zone);
         length--;
+    }
+    if (rdma_ip) {
+        addReplyBulkCString(c, "rdma-ip");
+        addReplyBulkCString(c, rdma_ip);
+        addReplyBulkCString(c, "rdma-port");
+        addReplyLongLong(c, rdma_port);
+        length -= 2;
     }
 
     serverAssert(length == 0);

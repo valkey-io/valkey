@@ -34,6 +34,9 @@ start_cluster 3 3 {tags {external:skip cluster}} {
     test "Cluster shards response is ok for shard 0" {
         set node_0_id [R $primary_node CLUSTER MYID]
         assert_equal $shard_0_slot_coverage [dict get [get_node_info_from_shard $node_0_id $validation_node "shard"] "slots"]
+        set node [get_node_info_from_shard $node_0_id $validation_node]
+        assert_equal 0 [dict exists $node rdma-ip]
+        assert_equal 0 [dict exists $node rdma-port]
     }
 
     test "Kill a node and tell the replica to immediately takeover" {

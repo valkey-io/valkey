@@ -23,6 +23,7 @@ The following networking metadata may be returned:
 * `ip`: When the preferred endpoint is not set to IP.
 * `hostname`: When a node has an announced hostname but the primary endpoint is not set to hostname.
 * `availability-zone`: When the node has a non-empty `availability-zone` configuration value. This key is omitted when the value is empty.
+* `rdma-ip` and `rdma-port`: The same optional RDMA address and integer port as in [`CLUSTER SHARDS`](cluster-shards.md).
 
 ## Nested Result Array
 Each nested result is:

@@ -9,7 +9,9 @@ This work is licensed under BSD 3-Clause, License 1 of the COPYING file in
 the top-level directory.
 ==========================================================================
 """
+import json
 import os
+import socket
 import subprocess
 import netifaces
 import time
@@ -190,6 +192,146 @@ def server_base_cmd(svrpath, tmpdir, ipaddr):
             "--rdma-port", str(RDMA_PORT), "--rdma-bind", ipaddr]
 
 
+def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
+    listeners = []
+    servers = []
+    family = socket.AF_INET6 if ':' in ipaddr else socket.AF_INET
+    tcp_ip = '::1' if family == socket.AF_INET6 else '127.0.0.1'
+    try:
+        for _ in range(6):
+            sock = socket.socket(family)
+            listeners.append(sock)
+            sock.bind((tcp_ip, 0))
+        ports = [s.getsockname()[1] for s in listeners]
+    finally:
+        for sock in listeners:
+            sock.close()
+
+    def cli(port, *args, options=(), error=None):
+        destination = ipaddr if '--rdma' in options else tcp_ip
+        result = subprocess.run([clipath, '-h', destination, '-p', str(port), '-t', '2', '-e', *options, *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8, text=True)
+        if error is not None:
+            if not result.returncode or error not in result.stdout:
+                raise RuntimeError(result.stdout)
+        else:
+            result.check_returncode()
+        return result.stdout.strip()
+
+    def check_topology(observer, expected):
+        shards = json.loads(cli(ports[observer], 'CLUSTER', 'SHARDS', options=('-3', '--json')))
+        slots = json.loads(cli(ports[observer], 'CLUSTER', 'SLOTS', options=('-3', '--json')))
+        for nodes in ({n['id']: n for shard in shards for n in shard['nodes']},
+                      {n[2]: n[3] for slot in slots for n in slot[2:]}):
+            if set(nodes) != set(ids):
+                return False
+            for node_id, port in zip(ids, expected):
+                node = nodes[node_id]
+                if port is None:
+                    if 'rdma-ip' in node or 'rdma-port' in node:
+                        return False
+                elif (node.get('rdma-ip'), node.get('rdma-port')) != (ipaddr, port):
+                    return False
+        return True
+
+    def wait_topology(observer, expected):
+        for _ in range(80):
+            if check_topology(observer, expected):
+                return
+            time.sleep(0.1)
+        raise RuntimeError('Unexpected RDMA cluster topology')
+
+    def enable_rdma(port):
+        for _ in range(8):
+            with socket.socket(family) as sock:
+                sock.bind((tcp_ip, 0))
+                candidate = sock.getsockname()[1]
+            if candidate == RDMA_PORT:
+                continue
+            try:
+                cli(port, 'CONFIG', 'SET', 'rdma-port', str(candidate))
+                return candidate
+            except subprocess.CalledProcessError as err:
+                if 'Unable to listen on this port for RDMA' not in err.output:
+                    raise
+        raise RuntimeError('Could not allocate a test RDMA listener')
+
+    def inbound_link_ctime(observer, peer_id):
+        links = json.loads(cli(ports[observer], 'CLUSTER', 'LINKS', options=('-3', '--json')))
+        for link in links:
+            if link.get('direction') == 'from' and link.get('node') == peer_id:
+                return link.get('create-time')
+        return None
+
+    try:
+        for i, rdma_port in enumerate((RDMA_PORT, 0, 0)):
+            cmd = server_base_cmd(svrpath, tmpdir, ipaddr) + [
+                '--port', str(ports[i]), '--bind', tcp_ip, '--save', '', '--repl-diskless-sync-delay', '0',
+                '--dbfilename', 'dump-rdma-cluster-{}.rdb'.format(i), '--enable-debug-command', 'local',
+                '--cluster-enabled', 'yes', '--cluster-port', str(ports[3 + i]),
+                '--cluster-config-file', 'nodes-rdma-{}.conf'.format(i),
+                '--cluster-announce-ip', tcp_ip, '--rdma-port', str(rdma_port)]
+            server = start_server(cmd, os.path.join(tmpdir, 'server-rdma-cluster-{}.log'.format(i)))
+            if server is None:
+                return 1
+            servers.append(server)
+        ids = [cli(p, 'CLUSTER', 'MYID') for p in ports[:3]]
+        cli(ports[0], 'CLUSTER', 'ADDSLOTSRANGE', '0', '8191')
+        cli(ports[1], 'CLUSTER', 'ADDSLOTSRANGE', '8192', '16383')
+        cli(ports[0], 'CLUSTER', 'MEET', tcp_ip, str(ports[1]), str(ports[4]))
+        cli(ports[2], 'CLUSTER', 'MEET', tcp_ip, str(ports[0]), str(ports[3]))
+        for _ in range(80):
+            if (ids[0] in cli(ports[2], 'CLUSTER', 'NODES') and
+                    'cluster_state:ok' in cli(ports[0], 'CLUSTER', 'INFO')):
+                break
+            time.sleep(0.1)
+        cli(ports[2], 'CLUSTER', 'REPLICATE', ids[0])
+        cli(ports[0], 'SET', 'bar', 'rdma')
+        wait_topology(1, (RDMA_PORT, None, None))
+        if 'rdma-' in cli(ports[1], 'CLUSTER', 'NODES'):
+            raise RuntimeError('CLUSTER NODES returned RDMA metadata')
+
+        replica_rdma_port = enable_rdma(ports[2])
+        expected = (RDMA_PORT, None, replica_rdma_port)
+        wait_topology(0, expected)
+        wait_topology(1, expected)
+        prev_ctime = inbound_link_ctime(1, ids[0])
+        if prev_ctime is None:
+            raise RuntimeError('Missing inbound cluster link from node 0 to node 1')
+        time.sleep(0.01)
+        cli(ports[0], 'DEBUG', 'CLUSTERLINK', 'KILL', 'to', ids[1])
+        for _ in range(80):
+            new_ctime = inbound_link_ctime(1, ids[0])
+            if new_ctime is not None and new_ctime != prev_ctime:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError('Cluster link from node 0 to node 1 did not reconnect')
+        if not check_topology(1, expected):
+            raise RuntimeError('RDMA endpoint disappeared after cluster bus reconnect')
+        cli(ports[0], 'CONFIG', 'SET', 'rdma-port', str(replica_rdma_port),
+            error='Unable to listen on this port for RDMA')
+        configured = json.loads(cli(ports[0], 'CONFIG', 'GET', 'rdma-port', options=('-3', '--json')))
+        if configured.get('rdma-port') != str(RDMA_PORT) or not check_topology(0, expected):
+            raise RuntimeError('RDMA port or topology did not roll back')
+        if cli(RDMA_PORT, 'PING', options=('--rdma',)) != 'PONG':
+            raise RuntimeError('RDMA listener did not recover after rollback')
+        cli(ports[2], 'CONFIG', 'SET', 'rdma-port', '0')
+        wait_topology(0, (RDMA_PORT, None, None))
+        wait_topology(2, (RDMA_PORT, None, None))
+        print('Valkey Over RDMA cluster rollout, separate bind IP and port rollback [OK]')
+        return 0
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as err:
+        print('Valkey Over RDMA cluster rollout and port rollback [FAILED]: {}'.format(err))
+        for _, logfile, logpath in servers:
+            logfile.flush()
+            print_server_log(logpath, 'cluster rollout')
+        return 1
+    finally:
+        for server in servers:
+            stop_server(server)
+
+
 def test_rdma(ipaddr):
     valkeydir = os.path.dirname(os.path.abspath(__file__)) + "/../.."
     tmpdir = valkeydir + "/tests/rdma/tmp"
@@ -230,7 +372,9 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
-        return 0
+        stop_server(svr)
+        svr = None
+        return test_cluster_rdma_endpoints(svrpath, valkeydir + '/src/valkey-cli', tmpdir, ipaddr)
     finally:
         stop_server(svr)
         subprocess.Popen("rm -rf " + tmpdir, shell=True).wait()

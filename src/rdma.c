@@ -1621,6 +1621,8 @@ static int connRdmaIsLocal(connection *conn) {
     return -1;
 }
 
+static void connRdmaCloseListener(connListener *listener);
+
 int connRdmaListen(connListener *listener) {
     int j, ret;
     char **bindaddr = listener->bindaddr;
@@ -1653,7 +1655,7 @@ int connRdmaListen(connListener *listener) {
 
         if (ret == ANET_ERR) {
             serverLog(LL_WARNING, "RDMA: Could not create server for %s:%d: %s", addr, port, server.neterr);
-
+            connRdmaCloseListener(listener);
             return C_ERR;
         }
 

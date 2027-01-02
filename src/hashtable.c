@@ -634,8 +634,8 @@ static void rehashStepFinalize(hashtable *ht) {
 static bucket *fetchEntriesForExpand(bucket *b, void *buf[], int *size, int max_bucket_count) {
     *size = 0;
     for (int idx = 0; idx < max_bucket_count && b != NULL; idx += 1) {
-        for (int pos = 0; pos < numBucketPositions(b); pos++) {
-            if (!isPositionFilled(b, pos)) continue; /* empty */
+        for (BUCKET_BITS_TYPE m = b->presence; m; m &= m - 1) {
+            int pos = __builtin_ctz(m);
             buf[*size] = b->entries[pos];
             (*size)++;
         }
@@ -672,8 +672,8 @@ static void rehashStepExpand(hashtable *ht) {
 
 /* Rehashes a bucket during table shrinkage. */
 static void rehashBucketShrink(hashtable *ht, bucket *b) {
-    for (int pos = 0; pos < numBucketPositions(b); pos++) {
-        if (!isPositionFilled(b, pos)) continue; /* empty */
+    for (BUCKET_BITS_TYPE m = b->presence; m; m &= m - 1) {
+        int pos = __builtin_ctz(m);
         void *entry = b->entries[pos];
         uint8_t h2 = b->hashes[pos];
         /* When shrinking, it's possible to avoid computing the hash. We can
@@ -1082,10 +1082,7 @@ static bucket *findBucketForInsert(hashtable *ht, uint64_t hash, int *pos_in_buc
         b = getChildBucket(b);
     }
     /* Find a free slot in the bucket. There must be at least one. */
-    int pos;
-    for (pos = 0; pos < ENTRIES_PER_BUCKET; pos++) {
-        if (!isPositionFilled(b, pos)) break;
-    }
+    int pos = __builtin_ctz(~b->presence);
     assert(pos < ENTRIES_PER_BUCKET);
     assert(pos_in_bucket != NULL);
     *pos_in_bucket = pos;
@@ -1164,10 +1161,9 @@ static inline incrementalFind *incrementalFindFromOpaque(hashtableIncrementalFin
 /* Prefetches all filled entries in the given bucket to optimize future memory access. */
 static void prefetchBucketEntries(bucket *b) {
     if (!b->presence) return;
-    for (int pos = 0; pos < numBucketPositions(b); pos++) {
-        if (isPositionFilled(b, pos)) {
-            valkey_prefetch(b->entries[pos]);
-        }
+    for (BUCKET_BITS_TYPE m = b->presence; m; m &= m - 1) {
+        int pos = __builtin_ctz(m);
+        valkey_prefetch(b->entries[pos]);
     }
 }
 
@@ -1222,10 +1218,9 @@ static void prefetchBucketForScan(bucket *b) {
 static void prefetchBucketValues(bucket *b, hashtable *ht) {
     if (!b->presence) return;
     assert(ht->type->entryPrefetchValue != NULL);
-    for (int pos = 0; pos < numBucketPositions(b); pos++) {
-        if (isPositionFilled(b, pos)) {
-            ht->type->entryPrefetchValue(b->entries[pos]);
-        }
+    for (BUCKET_BITS_TYPE m = b->presence; m; m &= m - 1) {
+        int pos = __builtin_ctz(m);
+        ht->type->entryPrefetchValue(b->entries[pos]);
     }
 }
 
@@ -1308,10 +1303,9 @@ void hashtableEmpty(hashtable *ht, void(callback)(hashtable *)) {
                 do {
                     /* Call the destructor with each entry. */
                     if (ht->type->entryDestructor != NULL && b->presence != 0) {
-                        for (int pos = 0; pos < ENTRIES_PER_BUCKET; pos++) {
-                            if (isPositionFilled(b, pos)) {
-                                ht->type->entryDestructor(b->entries[pos]);
-                            }
+                        for (BUCKET_BITS_TYPE m = b->presence; m; m &= m - 1) {
+                            int pos = __builtin_ctz(m);
+                            ht->type->entryDestructor(b->entries[pos]);
                         }
                     }
                     bucket *next = getChildBucket(b);

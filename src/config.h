@@ -180,6 +180,18 @@
 #define VALKEY_NO_SANITIZE(sanitizer)
 #endif
 
+/* Opt a local variable out of -ftrivial-auto-var-init, which would otherwise
+ * clear it on every call. Use it only for large buffers on hot paths that are
+ * always written before they are read, and say so at the declaration. */
+#if defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define VALKEY_NO_AUTO_INIT __attribute__((uninitialized))
+#endif
+#endif
+#if !defined(VALKEY_NO_AUTO_INIT)
+#define VALKEY_NO_AUTO_INIT
+#endif
+
 #if defined(__SANITIZE_ADDRESS__)
 /* GCC */
 #define VALKEY_ADDRESS_SANITIZER 1

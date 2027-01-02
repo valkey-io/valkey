@@ -57,6 +57,9 @@ typedef enum {
 
 typedef struct streamWriter {
     streamCompressor compressor;
+    uint8_t *in_buf;
+    size_t in_buf_len;
+    size_t in_buf_size;
     uint8_t *out_buf;
     size_t out_buf_size;
     streamWriterWriteFn write_cb;

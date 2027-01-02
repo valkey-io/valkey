@@ -88,6 +88,7 @@ static int readVcsEnvelope(const uint8_t *buf, uint8_t expected_stream_kind, com
 
 /* ===== Streaming Writer ===== */
 
+#define STREAM_WRITER_INPUT_BUFFER_SIZE (64 * 1024)
 #define STREAM_WRITER_INPUT_CHUNK_SIZE (1024 * 1024)
 
 int streamWriterInit(streamWriter *writer, compressionAlgo algo, bool codec_checksum, streamWriterWriteFn write_cb, void *write_ctx) {
@@ -100,19 +101,6 @@ int streamWriterInit(streamWriter *writer, compressionAlgo algo, bool codec_chec
         writer->state = STREAM_WRITER_STATE_ERROR;
         return C_ERR;
     }
-    return C_OK;
-}
-
-/* Envelope is emitted lazily so a writer that's created but never written
- * doesn't leave a stub envelope on the output. */
-static int streamWriterEnsureEnvelope(streamWriter *writer) {
-    if (writer->state == STREAM_WRITER_STATE_ACTIVE) return C_OK;
-    if (writer->state != STREAM_WRITER_STATE_INITIAL) return C_ERR;
-    if (writeVcsEnvelope(writer->write_cb, writer->write_ctx, writer->compressor.algo, VCS_STREAM_RDB) == C_ERR) {
-        writer->state = STREAM_WRITER_STATE_ERROR;
-        return C_ERR;
-    }
-    writer->state = STREAM_WRITER_STATE_ACTIVE;
     return C_OK;
 }
 
@@ -140,22 +128,80 @@ static int streamWriterFeedAndWrite(streamWriter *writer,
     return C_OK;
 }
 
+/* Envelope is emitted lazily so a writer that's created but never written
+ * doesn't leave a stub envelope on the output. Also prime the codec frame
+ * header on first activation so sink failures and header visibility match
+ * unbuffered streaming. */
+static int streamWriterEnsureEnvelope(streamWriter *writer) {
+    if (writer->state == STREAM_WRITER_STATE_ACTIVE) return C_OK;
+    if (writer->state != STREAM_WRITER_STATE_INITIAL) return C_ERR;
+    if (writeVcsEnvelope(writer->write_cb, writer->write_ctx, writer->compressor.algo, VCS_STREAM_RDB) == C_ERR) {
+        writer->state = STREAM_WRITER_STATE_ERROR;
+        return C_ERR;
+    }
+    if (streamWriterFeedAndWrite(writer, NULL, 0, COMPRESS_FLUSH_CONTINUE) == C_ERR) {
+        return C_ERR;
+    }
+    writer->state = STREAM_WRITER_STATE_ACTIVE;
+    return C_OK;
+}
+
 int streamWriterWrite(streamWriter *writer, const void *buf, size_t len) {
     /* Writes after finish are a caller bug; silently dropping them would
      * corrupt the consumer's view of the stream. */
     if (writer->state == STREAM_WRITER_STATE_FINISHED || writer->state == STREAM_WRITER_STATE_ERROR) return C_ERR;
     if (len == 0) return C_OK;
 
+    if (streamWriterEnsureEnvelope(writer) == C_ERR) return C_ERR;
+
     const uint8_t *src = (const uint8_t *)buf;
     size_t remaining = len;
-    if (streamWriterEnsureEnvelope(writer) == C_ERR) return C_ERR;
-    while (remaining > 0) {
+
+    /* Fast path: stage small writes to amortize per-call codec overhead. */
+    if (remaining < STREAM_WRITER_INPUT_BUFFER_SIZE - writer->in_buf_len) {
+        if (writer->in_buf == NULL) {
+            writer->in_buf = zmalloc(STREAM_WRITER_INPUT_BUFFER_SIZE);
+            writer->in_buf_size = STREAM_WRITER_INPUT_BUFFER_SIZE;
+        }
+        memcpy(writer->in_buf + writer->in_buf_len, src, remaining);
+        writer->in_buf_len += remaining;
+        return C_OK;
+    }
+
+    /* Flush any previously staged bytes by topping up the staging buffer. */
+    if (writer->in_buf_len > 0) {
+        size_t space = writer->in_buf_size - writer->in_buf_len;
+        size_t to_copy = remaining < space ? remaining : space;
+        memcpy(writer->in_buf + writer->in_buf_len, src, to_copy);
+        writer->in_buf_len += to_copy;
+        src += to_copy;
+        remaining -= to_copy;
+
+        size_t flush_len = writer->in_buf_len;
+        writer->in_buf_len = 0;
+        if (streamWriterFeedAndWrite(writer, writer->in_buf, flush_len, COMPRESS_FLUSH_CONTINUE) == C_ERR) {
+            return C_ERR;
+        }
+    }
+
+    /* Pass >= 64 KiB chunks directly to the codec without staging. */
+    while (remaining >= STREAM_WRITER_INPUT_BUFFER_SIZE) {
         size_t chunk_len = remaining < STREAM_WRITER_INPUT_CHUNK_SIZE
                                ? remaining
                                : STREAM_WRITER_INPUT_CHUNK_SIZE;
         if (streamWriterFeedAndWrite(writer, src, chunk_len, COMPRESS_FLUSH_CONTINUE) == C_ERR) return C_ERR;
         src += chunk_len;
         remaining -= chunk_len;
+    }
+
+    /* Stage any trailing bytes (< 64 KiB). */
+    if (remaining > 0) {
+        if (writer->in_buf == NULL) {
+            writer->in_buf = zmalloc(STREAM_WRITER_INPUT_BUFFER_SIZE);
+            writer->in_buf_size = STREAM_WRITER_INPUT_BUFFER_SIZE;
+        }
+        memcpy(writer->in_buf, src, remaining);
+        writer->in_buf_len = remaining;
     }
     return C_OK;
 }
@@ -167,13 +213,20 @@ int streamWriterFinish(streamWriter *writer) {
     /* Even an empty stream produces a valid envelope + empty frame so the
      * loader sees a well-formed file. */
     if (streamWriterEnsureEnvelope(writer) == C_ERR) return C_ERR;
-    if (streamWriterFeedAndWrite(writer, NULL, 0, COMPRESS_FLUSH_END) == C_ERR) return C_ERR;
+    const uint8_t *pending = writer->in_buf_len > 0 ? writer->in_buf : NULL;
+    size_t pending_len = writer->in_buf_len;
+    writer->in_buf_len = 0;
+    if (streamWriterFeedAndWrite(writer, pending, pending_len, COMPRESS_FLUSH_END) == C_ERR) return C_ERR;
     writer->state = STREAM_WRITER_STATE_FINISHED;
     return C_OK;
 }
 
 void streamWriterFree(streamWriter *writer) {
     streamCompressorFree(&writer->compressor);
+    zfree(writer->in_buf);
+    writer->in_buf = NULL;
+    writer->in_buf_len = 0;
+    writer->in_buf_size = 0;
     zfree(writer->out_buf);
     writer->out_buf = NULL;
     writer->out_buf_size = 0;

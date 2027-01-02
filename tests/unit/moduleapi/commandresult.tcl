@@ -498,6 +498,79 @@ start_server {tags {"modules"}} {
         r cmdresult.unsubscribe
     }
 
+    test {Module commandresult - acl_rejected: EXEC-time denial inside MULTI} {
+        cleanup_callback
+        r cmdresult.register acl_rejected
+
+        # Queue GET while it is allowed, then revoke it before EXEC.
+        r acl setuser testuser_multi_acl on >testpass +multi +exec +get +client ~*
+        set rd [valkey_deferring_client]
+        $rd auth testuser_multi_acl testpass
+        $rd read
+        $rd client id
+        set rd_client_id [$rd read]
+        $rd multi
+        assert_equal {OK} [$rd read]
+        $rd get secret_key
+        assert_equal {QUEUED} [$rd read]
+        r acl setuser testuser_multi_acl -get
+        $rd exec
+        catch {$rd read} e
+        assert_match {*NOPERM*} $e
+        $rd close
+
+        set stats [r cmdresult.stats]
+        assert_equal [dict get $stats acl_denied_count] 1
+
+        set log [r cmdresult.getlog 1]
+        set entry [lindex $log 0]
+        assert_equal [dict get $entry status] "acl_rejected"
+        assert_equal [dict get $entry command] "get"
+        # VALKEYMODULE_ACL_LOG_CMD = 1
+        assert_equal [dict get $entry subevent] 1
+        assert_equal [dict get $entry rejection_context] ""
+        assert_equal [dict get $entry client_id] $rd_client_id
+        assert_equal [dict get $entry is_module_client] 0
+
+        r acl deluser testuser_multi_acl
+        r cmdresult.unsubscribe
+    }
+
+    test {Module commandresult - acl_rejected: denied key inside Lua server.pcall} {
+        cleanup_callback
+        r cmdresult.register acl_rejected
+
+        # The script catches the command error, so no outer command failure is
+        # visible. The ACL rejection event must still be emitted for the inner GET.
+        r acl setuser testuser_lua_acl on >testpass +eval +get +client ~allowed:*
+        set rd [valkey_deferring_client]
+        $rd auth testuser_lua_acl testpass
+        $rd read
+        $rd client id
+        set rd_client_id [$rd read]
+        $rd eval {local err = server.pcall('GET', 'denied_key'); return 'swallowed'} 0
+        assert_equal {swallowed} [$rd read]
+        $rd close
+
+        set stats [r cmdresult.stats]
+        assert_equal [dict get $stats acl_denied_count] 1
+
+        set log [r cmdresult.getlog 1]
+        set entry [lindex $log 0]
+        assert_equal [dict get $entry status] "acl_rejected"
+        assert_equal [dict get $entry command] "get"
+        # VALKEYMODULE_ACL_LOG_KEY = 2
+        assert_equal [dict get $entry subevent] 2
+        assert_equal [dict get $entry rejection_context] "denied_key"
+        # The event is attributed to the client that ran the script, not the
+        # temporary client used to execute the denied command.
+        assert_equal [dict get $entry client_id] $rd_client_id
+        assert_equal [dict get $entry is_module_client] 0
+
+        r acl deluser testuser_lua_acl
+        r cmdresult.unsubscribe
+    }
+
     test {Module commandresult - acl_rejected events not fired when not subscribed} {
         cleanup_callback
         r cmdresult.register failure

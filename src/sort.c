@@ -484,11 +484,16 @@ void sortCommandGeneric(client *c, int readonly) {
                 if (sortby) vector[j].u.cmpobj = getDecodedObject(byval);
             } else {
                 if (sdsEncodedObject(byval)) {
-                    char *eptr;
-                    errno = 0;
-                    vector[j].u.score = valkey_strtod_sds(objectGetVal(byval), &eptr);
-                    if (eptr[0] != '\0' || errno == ERANGE || errno == EINVAL || isnan(vector[j].u.score)) {
-                        int_conversion_error = 1;
+                    if (sdslen(objectGetVal(byval)) == 0) {
+                        /* An empty value is treated as 0. */
+                        vector[j].u.score = 0;
+                    } else {
+                        char *eptr;
+                        errno = 0;
+                        vector[j].u.score = valkey_strtod_sds(objectGetVal(byval), &eptr);
+                        if (eptr[0] != '\0' || errno == ERANGE || errno == EINVAL || isnan(vector[j].u.score)) {
+                            int_conversion_error = 1;
+                        }
                     }
                 } else if (byval->encoding == OBJ_ENCODING_INT) {
                     /* Don't need to decode the object if it's

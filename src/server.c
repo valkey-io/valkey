@@ -5485,7 +5485,7 @@ int finishShutdown(void) {
     }
 
     /* Handle cluster-related matters when shutdown. */
-    if (server.cluster_enabled) clusterHandleServerShutdown(failover);
+    client *failover_replica = server.cluster_enabled ? clusterHandleServerShutdown(failover) : NULL;
 
     /* The auto failover above feeds CLUSTER FAILOVER to the replicas but not
      * to the AOF, which was fsynced already. With the AOF buffer empty this
@@ -5502,7 +5502,7 @@ int finishShutdown(void) {
 
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
-    flushReplicasOutputBuffers();
+    flushReplicasOutputBuffers(failover_replica);
 
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);

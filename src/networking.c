@@ -2842,12 +2842,13 @@ static void postWriteToReplica(client *c) {
  * last block to send and the end position within it (the start is the
  * replica's own cursor, ref_repl_buf_node/ref_block_pos). The main thread
  * reads the live send limit (the buffer tail, or the last durable byte under
- * reply blocking); an IO thread uses the snapshot taken when the write job was
- * dispatched. Returns false when there is nothing the replica may be sent.
+ * reply blocking, except for the selected replica during shutdown failover);
+ * an IO thread uses the snapshot taken when the write job was dispatched.
+ * Returns false when there is nothing the replica may be sent.
  * Shared by the plaintext and compressed write paths. */
-static bool getReplicaWriteRange(client *c, listNode **last_node, size_t *last_pos) {
+static bool getReplicaWriteRange(client *c, listNode **last_node, size_t *last_pos, bool shutdown_failover) {
     if (inMainThread()) {
-        if (!isPrimaryReplyBlockingEnabled()) {
+        if (shutdown_failover || !isPrimaryReplyBlockingEnabled()) {
             *last_node = listLast(server.repl_buffer_blocks);
             if (!*last_node) return false;
             *last_pos = ((replBufBlock *)listNodeValue(*last_node))->used;
@@ -2890,7 +2891,7 @@ static int compressReplicaDataToOutputBuffer(replicaCompressionState *compressio
 }
 
 /* Compressed write path for replicas on either the IO thread or the main thread. */
-static void writeToReplicaCompressed(client *c) {
+static void writeToReplicaCompressed(client *c, bool shutdown_failover) {
     replicaCompressionState *compression = c->repl_data->repl_compression;
 
     /* Finish sending the previous batch's leftover first; compressed bytes
@@ -2917,7 +2918,7 @@ static void writeToReplicaCompressed(client *c) {
 
     listNode *last_node;
     size_t last_pos;
-    if (!getReplicaWriteRange(c, &last_node, &last_pos)) return;
+    if (!getReplicaWriteRange(c, &last_node, &last_pos, shutdown_failover)) return;
     listNode *first_node = c->repl_data->ref_repl_buf_node;
 
     /* Compress new replication-backlog bytes, capped at
@@ -2987,20 +2988,20 @@ static void writeToReplicaCompressed(client *c) {
     compression->out_buf_pos = c->nwritten;
 }
 
-static void writeToReplica(client *c) {
+static void writeToReplica(client *c, bool shutdown_failover) {
     serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
 
     /* Compressed replicas use the framed write path; the decision lives here so
      * callers do not branch on the per-replica compression state. */
     if (c->repl_data->repl_compression != NULL) {
-        writeToReplicaCompressed(c);
+        writeToReplicaCompressed(c, shutdown_failover);
         return;
     }
 
     listNode *last_node;
     size_t last_pos;
 
-    if (!getReplicaWriteRange(c, &last_node, &last_pos)) return;
+    if (!getReplicaWriteRange(c, &last_node, &last_pos, shutdown_failover)) return;
 
     listNode *first_node = c->repl_data->ref_repl_buf_node;
 
@@ -3671,14 +3672,14 @@ int postWriteToClient(client *c) {
  * error.
  *
  * This function is called by main-thread only */
-int writeToClient(client *c) {
+static int writeToClientInternal(client *c, bool shutdown_failover) {
     if (c->io_write_state != CLIENT_IDLE || c->io_read_state != CLIENT_IDLE) return C_OK;
 
     c->nwritten = 0;
     c->write_flags = 0;
 
     if (getClientType(c) == CLIENT_TYPE_REPLICA) {
-        writeToReplica(c);
+        writeToReplica(c, shutdown_failover);
     } else if (!isMonitorOutputHeld(c)) {
         /* A held MONITOR is not written, even from an installed write handler
          * (e.g. while a busy script yields). postWriteToClient() removes the
@@ -3687,6 +3688,10 @@ int writeToClient(client *c) {
     }
 
     return postWriteToClient(c);
+}
+
+int writeToClient(client *c) {
+    return writeToClientInternal(c, false);
 }
 
 /* Write event handler. Just send data to the client. */
@@ -7044,7 +7049,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * output buffers without returning control to the event loop.
  * This is also called by SHUTDOWN for a best-effort attempt to send
  * replicas the latest writes. */
-void flushReplicasOutputBuffers(void) {
+void flushReplicasOutputBuffers(client *shutdown_failover_replica) {
     listIter li;
     listNode *ln;
 
@@ -7052,6 +7057,14 @@ void flushReplicasOutputBuffers(void) {
     while ((ln = listNext(&li))) {
         client *replica = listNodeValue(ln);
         int can_receive_writes = connHasWriteHandler(replica->conn) || (replica->flag.pending_write);
+
+        /* During the initial AOF rewrite, the durable offset stays frozen.
+         * The selected failover replica already acknowledged everything before
+         * CLUSTER FAILOVER was queued. Send the remaining command only to
+         * that replica, without advancing the AOF durability watermark
+         * or releasing held writes to any other replica. */
+        bool shutdown_failover = replica == shutdown_failover_replica &&
+                                 server.aof_state == AOF_WAIT_REWRITE && isPrimaryReplyBlockingEnabled();
 
         /* We don't want to send the pending data to the replica in a few
          * cases:
@@ -7068,8 +7081,9 @@ void flushReplicasOutputBuffers(void) {
          * 3. Obviously if the replica is not ONLINE.
          */
         if (isReplicaReadyForReplData(replica) && !(replica->flag.close_asap) && can_receive_writes &&
-            !replica->repl_data->repl_start_cmd_stream_on_ack && clientHasPendingReplies(replica)) {
-            writeToClient(replica);
+            !replica->repl_data->repl_start_cmd_stream_on_ack &&
+            (shutdown_failover ? clientHasUnsentOutput(replica) : clientHasPendingReplies(replica))) {
+            writeToClientInternal(replica, shutdown_failover);
         }
     }
 }
@@ -7480,7 +7494,7 @@ void ioThreadWriteToClient(client *c) {
     serverAssert(c->io_write_state == CLIENT_PENDING_IO);
     c->nwritten = 0;
     if (c->write_flags & WRITE_FLAGS_IS_REPLICA) {
-        writeToReplica(c);
+        writeToReplica(c, false);
     } else {
         _writeToClient(c);
     }
@@ -7500,7 +7514,7 @@ void testOnlyPostWriteToReplica(client *c) {
 }
 
 void testOnlyWriteToReplica(client *c) {
-    writeToReplica(c);
+    writeToReplica(c, false);
 }
 
 void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv) {

@@ -52,7 +52,7 @@ void clusterInitLast(void);
 void clusterCron(void);
 void clusterBeforeSleep(void);
 int verifyClusterConfigWithData(void);
-void clusterHandleServerShutdown(bool auto_failover);
+client *clusterHandleServerShutdown(bool auto_failover);
 
 int clusterModuleMessageLengthValid(uint32_t len);
 

@@ -175,3 +175,173 @@ start_cluster 3 4 {tags {external:skip cluster}} {
 start_cluster 3 4 {tags {external:skip cluster}} {
     test_shutdown_respects_nofailover sigterm 1
 }
+
+# A replica that acknowledged the entire replication stream before the initial
+# AOF rewrite began can still be handed primaryship on a forced shutdown,
+# provided the stream has not advanced (including PING or GETACK).
+foreach repl_compression {no yes} {
+    start_cluster 3 3 [list tags {external:skip cluster durability} overrides [list repl-compression $repl_compression]] {
+        test "Failover on shutdown during initial AOF rewrite (compression=[lindex [R 0 config get repl-compression] 1])" {
+            set primary [srv 0 client]
+            set replica [srv -3 client]
+            test_config_set $primary appendfsync always
+            test_config_set $primary bio-aof-offload-enabled yes
+            test_config_set $primary repl-ping-replica-period 3600
+            for {set id 0} {$id < 6} {incr id} {
+                test_config_set [list R $id] cluster-node-timeout 120000
+            }
+
+            for {set i 0} {$i < 100} {incr i} {
+                $primary set "{key_991803}:$i" $i
+            }
+            wait_for_condition 1000 50 {
+                [check_replica_acked_ofs $primary [srv -3 host] [srv -3 port]]
+            } else {
+                fail "Replica did not acknowledge the pre-rewrite offset"
+            }
+            set before [status $primary master_repl_offset]
+
+            # An additional replication stream at the same offset, without a
+            # cluster node ID, is not eligible for the shutdown handoff.
+            set observer [valkey_deferring_client]
+            test_defer [list $observer close]
+            $observer replconf listening-port 1 version [s valkey_version] capa psync2
+            assert_equal OK [$observer read]
+            $observer psync [status $primary master_replid] [expr {$before + 1}]
+            assert_match "CONTINUE*" [$observer read]
+            $observer replconf ack $before
+            wait_for_condition 1000 50 {
+                [check_replica_acked_ofs $primary [srv 0 host] 1]
+            } else {
+                fail "Observer did not acknowledge the pre-rewrite offset"
+            }
+
+            test_config_set $primary rdb-key-save-delay 1000000
+            test_config_set $primary appendonly yes
+            assert_equal 1 [status $primary aof_rewrite_in_progress]
+            assert {[getInfoProperty [$primary info debug] reply_blocking_previous_acked_offset] < $before}
+            assert_equal $before [status $primary master_repl_offset]
+
+            # A normal shutdown must still refuse to interrupt the initial rewrite.
+            assert_error {*Errors trying to SHUTDOWN*} {$primary shutdown nosave failover}
+            assert_equal 1 [status $primary aof_rewrite_in_progress]
+
+            catch {$primary shutdown nosave failover force}
+            wait_for_log_messages 0 {"*Perform auto failover to replica*"} 0 1000 10
+            wait_for_log_messages -3 {"*Forced failover primary request accepted*"} 0 [expr {$::valgrind ? 1000 : 200}] 50
+            wait_for_condition 1000 50 {
+                [s -3 role] eq "master"
+            } else {
+                fail "Synchronized replica was not promoted"
+            }
+            assert_equal 99 [$replica get "{key_991803}:99"]
+
+            # The non-target stream must receive no bytes beyond its original
+            # offset, even though the selected replica got the failover command.
+            set fd [$observer channel]
+            fconfigure $fd -blocking 0
+            set received ""
+            wait_for_condition 1000 50 {
+                [catch {append received [read $fd]}] || $received ne "" || [eof $fd]
+            } else {
+                fail "Observer connection did not close"
+            }
+            assert_equal "" $received
+        }
+    }
+}
+
+start_cluster 3 3 {tags {external:skip cluster durability}} {
+    test "Failover on shutdown during initial AOF rewrite rejects a replica missing writes" {
+        set primary [srv 0 client]
+        set replica [srv -3 client]
+        test_config_set $primary appendfsync always
+        test_config_set $primary bio-aof-offload-enabled yes
+        test_config_set $primary repl-ping-replica-period 3600
+        test_config_set $primary shutdown-timeout 0
+        for {set id 0} {$id < 6} {incr id} {
+            test_config_set [list R $id] cluster-node-timeout 120000
+        }
+
+        for {set i 0} {$i < 100} {incr i} {
+            $primary set "{key_991803}:$i" $i
+        }
+        wait_for_condition 1000 50 {
+            [check_replica_acked_ofs $primary [srv -3 host] [srv -3 port]]
+        } else {
+            fail "Replica did not acknowledge the pre-rewrite offset"
+        }
+        set before [status $primary master_repl_offset]
+
+        test_config_set $primary rdb-key-save-delay 1000000
+        test_config_set $primary appendonly yes
+        assert_equal 1 [status $primary aof_rewrite_in_progress]
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd set "{key_991803}:held" value
+        wait_for_condition 1000 50 {
+            [status $primary master_repl_offset] > $before
+        } else {
+            fail "Write was not propagated to the replication buffer"
+        }
+        assert_equal $before [status $replica master_repl_offset]
+        assert_equal 1 [status $primary aof_rewrite_in_progress]
+
+        catch {$primary shutdown nosave failover force}
+        wait_for_log_messages 0 {"*Unable to find a replica to perform the auto failover on shutdown*"} 0 1000 10
+        wait_for_log_messages 0 {"*Valkey is now ready to exit, bye bye*"} 0 1000 10
+        assert_equal 0 [count_log_message 0 "*Perform auto failover to replica*"]
+        assert_equal "slave" [s -3 role]
+        assert_equal 0 [count_log_message -3 "*Forced failover primary request accepted*"]
+        assert_equal $before [status $replica master_repl_offset]
+    }
+}
+
+# Once a periodic PING is held by the frozen send limit, the replica is no
+# longer fully caught up. The shutdown exception must not bypass eligibility
+# just because the additional replication bytes are control traffic.
+start_cluster 3 3 {tags {external:skip cluster durability}} {
+    test "Failover on shutdown during initial AOF rewrite rejects a replica missing a PING" {
+        set primary [srv 0 client]
+        set replica [srv -3 client]
+        test_config_set $primary appendfsync always
+        test_config_set $primary bio-aof-offload-enabled yes
+        # Keep the offset stable during setup, then restore the default PING
+        # interval during the rewrite so the only new traffic is a heartbeat.
+        test_config_set $primary repl-ping-replica-period 3600
+        test_config_set $primary shutdown-timeout 0
+        for {set id 0} {$id < 6} {incr id} {
+            test_config_set [list R $id] cluster-node-timeout 120000
+        }
+
+        for {set i 0} {$i < 100} {incr i} {
+            $primary set "{key_991803}:$i" $i
+        }
+        wait_for_condition 1000 50 {
+            [check_replica_acked_ofs $primary [srv -3 host] [srv -3 port]]
+        } else {
+            fail "Replica did not acknowledge the pre-rewrite offset"
+        }
+        set before [status $primary master_repl_offset]
+
+        test_config_set $primary rdb-key-save-delay 1000000
+        test_config_set $primary appendonly yes
+        assert_equal 1 [status $primary aof_rewrite_in_progress]
+        $primary config set repl-ping-replica-period 10
+        wait_for_condition [expr {$::valgrind ? 1000 : 400}] 50 {
+            [status $primary master_repl_offset] > $before
+        } else {
+            fail "Periodic replication PING was not queued"
+        }
+        assert_equal 1 [status $primary aof_rewrite_in_progress]
+        assert_equal $before [status $replica master_repl_offset]
+
+        catch {$primary shutdown nosave failover force}
+        wait_for_log_messages 0 {"*Unable to find a replica to perform the auto failover on shutdown*"} 0 1000 10
+        wait_for_log_messages 0 {"*Valkey is now ready to exit, bye bye*"} 0 1000 10
+        assert_equal 0 [count_log_message 0 "*Perform auto failover to replica*"]
+        assert_equal "slave" [s -3 role]
+        assert_equal 0 [count_log_message -3 "*Forced failover primary request accepted*"]
+        assert_equal $before [status $replica master_repl_offset]
+    }
+}

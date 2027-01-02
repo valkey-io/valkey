@@ -214,13 +214,19 @@ def test_rdma(ipaddr):
         stop_server(svr)
         svr = None
 
-        # Phase 2: RDMA + IO threads stress via valkey-benchmark (repro path for #3611).
+        # Phase 2: RDMA + IO threads stress via rdma-test and valkey-benchmark.
         svr_log = tmpdir + "/server-benchmark.log"
         svrcmd = server_base_cmd(svrpath, tmpdir, ipaddr) + [
             "--io-threads", str(IO_THREADS), "--io-threads-always-active", "yes"]
         svr = start_server(svrcmd, svr_log)
         if svr is None:
             return 1
+
+        clicmd = [clipath, "--thread", "4", "-h", ipaddr, "-p", str(RDMA_PORT)]
+        retval = run_cmd("rdma-test-io-threads", clicmd, 60)
+        if retval:
+            print_server_log(svr_log, "rdma-test-io-threads")
+            return retval
 
         benchcmd = [benchpath, "-h", ipaddr, "-p", str(RDMA_PORT), "--rdma", "-q",
                     "-d", "256", "--threads", "16", "-c", "128", "-P", "384",

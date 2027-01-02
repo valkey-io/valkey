@@ -737,7 +737,7 @@ int trySendReadToIOThreads(client *c) {
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
         c->read_flags = 0;
         c->io_read_state = CLIENT_IDLE;
-        connSetPostponeUpdateState(c->conn, 0);
+        connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
         return C_ERR;
     }
 
@@ -815,7 +815,7 @@ int trySendWriteToIOThreads(client *c) {
     jobPriority qidx = getJobPriority(c);
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], job) == false)) {
         c->io_write_state = CLIENT_IDLE;
-        connSetPostponeUpdateState(c->conn, 0);
+        connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
         c->write_flags = 0;
         c->io_last_reply_block = NULL;
         c->io_last_bufpos = 0;
@@ -1232,7 +1232,7 @@ int trySendAcceptToIOThreads(connection *conn) {
     if (unlikely(spmcEnqueue(&io_shared_inbox[JOB_PRIORITY_NORMAL], job) == false)) {
         c->io_read_state = CLIENT_IDLE;
         c->flag.pending_read = 0;
-        connSetPostponeUpdateState(c->conn, 0);
+        connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
         return C_ERR;
     }
 

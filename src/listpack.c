@@ -1490,14 +1490,14 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, listpackValidateEntryCB 
 
 /* Compare entry pointer to by 'p' with string 's' of length 'slen'.
  * Return 1 if equal. */
-unsigned int lpCompare(unsigned char *p, unsigned char *s, uint32_t slen) {
+unsigned int lpCompare(unsigned char *p, unsigned char *s, size_t slen) {
     unsigned char *value;
     int64_t sz;
     if (p[0] == LP_EOF) return 0;
 
     value = lpGet(p, &sz, NULL);
     if (value) {
-        return (slen == sz) && memcmp(value, s, slen) == 0;
+        return (slen == (size_t)sz) && memcmp(value, s, slen) == 0;
     } else {
         /* We use string2ll() to get an integer representation of the
          * string 's' and compare it to 'sval', it's much faster than convert

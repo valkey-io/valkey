@@ -4,9 +4,15 @@
         "complexity": "O(1)",
         "group": "cluster",
         "since": "3.0.0",
-        "arity": 3,
+        "arity": -3,
         "container": "CLUSTER",
         "function": "clusterCommand",
+        "history": [
+            [
+                "10.0.0",
+                "Added the `SAFE` modifier."
+            ]
+        ],
         "command_flags": [
             "NO_ASYNC_LOADING",
             "ADMIN",
@@ -16,6 +22,13 @@
             {
                 "name": "node-id",
                 "type": "string"
+            },
+            {
+                "name": "safe",
+                "type": "pure-token",
+                "token": "SAFE",
+                "optional": true,
+                "since": "10.0.0"
             }
         ],
         "reply_schema": {

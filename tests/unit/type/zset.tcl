@@ -2602,15 +2602,15 @@ start_server {tags {"zset"}} {
             r multi
             r zadd zset{t} 1 one
             r pexpire zset{t} 100
-            r debug sleep 0.2
+            r debug sleep 0.5
             r exec
 
             assert_equal {} [$rd read]
             set end [clock milliseconds]
 
-            # Before the fix in #13004, this time would have been 1200+ (i.e. more than 1200ms),
+            # Before the fix in #13004, this time would have been 1500+ (i.e. more than 1500ms),
             # now it should be 1000, but in order to avoid timing issues, we increase the range a bit.
-            assert_range [expr $end-$start] 1000 1150
+            assert_range [expr $end-$start] 1000 1450
             puts "Time: [expr $end-$start]"
 
             r debug set-active-expire 1

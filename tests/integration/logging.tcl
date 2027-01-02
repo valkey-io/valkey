@@ -83,6 +83,7 @@ tags {"valgrind:skip"} {
             after 100 ;# wait for the server to get into the sleep
             exec kill -SIGABRT $pid
             $check_cb "*crashed by signal*"
+            wait_for_process_exit $pid
         }
     }
 
@@ -90,8 +91,10 @@ tags {"valgrind:skip"} {
     set server_path [tmpdir server2.log]
     start_server [list overrides [list dir $server_path crash-memcheck-enabled no]] {
         test "Crash report generated on DEBUG SEGFAULT" {
+            set pid [s process_id]
             catch {r debug segfault}
             $check_cb "*crashed by signal*"
+            wait_for_process_exit $pid
         }
     }
 

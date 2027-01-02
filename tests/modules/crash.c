@@ -30,6 +30,16 @@ int keyspaceSegfaultCrash(ValkeyModuleCtx *ctx, int type, const char *event, Val
     return VALKEYMODULE_OK;
 }
 
+int keyspaceNullCallCrash(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    UNUSED(ctx);
+    UNUSED(type);
+    UNUSED(event);
+    UNUSED(key);
+    void (*volatile null_func)(void) = NULL;
+    null_func();
+    return VALKEYMODULE_OK;
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -42,6 +52,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         if (ValkeyModule_RegisterInfoFunc(ctx, assertCrash) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     } else if (!strcasecmp(ValkeyModule_StringPtrLen(argv[0], NULL), "keyspace_segfault")) {
         if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, keyspaceSegfaultCrash) == VALKEYMODULE_ERR)
+            return VALKEYMODULE_ERR;
+    } else if (!strcasecmp(ValkeyModule_StringPtrLen(argv[0], NULL), "keyspace_nullcall")) {
+        if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, keyspaceNullCallCrash) == VALKEYMODULE_ERR)
             return VALKEYMODULE_ERR;
     } else {
         return VALKEYMODULE_ERR;

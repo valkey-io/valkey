@@ -86,4 +86,19 @@ tags {"valgrind:skip"} {
             }
         }
     }
+
+    start_server {tags {"modules"} overrides {crash-memcheck-enabled no}} {
+        r module load $testmodule keyspace_nullcall
+        test "Crash report shows the original instruction pointer after a call to a NULL function pointer" {
+            catch {r set k 0}
+            wait_for_log_messages 0 {"*=== * BUG REPORT END. Make sure to include from START to END. ===*"} 0 10 1000
+            assert_equal 0 [count_log_message 0 "Crashed running signal handler"]
+            # The registers aren't logged on all platforms.
+            foreach reg {RIP pc} {
+                if {[count_log_message 0 "$reg:\[0-9a-f\]\\{16\\}"] > 0} {
+                    assert_equal 1 [count_log_message 0 "$reg:0000000000000000"]
+                }
+            }
+        }
+    }
 }

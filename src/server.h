@@ -3259,6 +3259,20 @@ int updatePrioritySubnets(const char *subnets_str);
 void readQueryFromClient(connection *conn);
 int prepareClientToWrite(client *c);
 writePreparedClient *prepareClientForFutureWrites(client *c);
+
+/* Collect consecutive RESP elements on the stack. Flush before writing
+ * anything else to the client or resolving a deferred length. */
+typedef struct replyBatch {
+    writePreparedClient *wpc;
+    size_t used;
+    char buf[1024];
+} replyBatch;
+
+void replyBatchInit(replyBatch *batch, client *c);
+void replyBatchAddBulk(replyBatch *batch, const void *p, size_t len);
+void replyBatchAddArrayLen(replyBatch *batch, long length);
+void replyBatchFlush(replyBatch *batch);
+
 void addReplyNull(client *c);
 void addWritePreparedReplyNull(writePreparedClient *c);
 void addReplyNullArray(client *c);

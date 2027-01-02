@@ -67,6 +67,22 @@ start_server {
         assert_equal [lindex $items 1 1] {item 2 value b}
     }
 
+    test {XRANGE preserves order around large fields and batch boundaries} {
+        test_defer {r del batch-stream}
+        set expected {}
+        set id 10
+        # Replies are batched up to 1024 bytes. The payload is flushed first from
+        # 448 bytes on, and ends exactly at byte 1024 with 465.
+        foreach len {0 31 32 446 447 448 464 465 466 512 513 4096 1} {
+            set fields [list before [string repeat y 500] payload [string repeat x $len] after "a\x00b\r\n"]
+            r XADD batch-stream [incr id]-1 {*}$fields
+            lappend expected [list $id-1 $fields]
+            assert_equal [lrange $expected end end] [r XRANGE batch-stream $id $id]
+        }
+        assert_equal $expected [r XRANGE batch-stream - +]
+        assert_equal [lreverse $expected] [r XREVRANGE batch-stream + -]
+    }
+
     test {XADD IDs are incremental} {
         set id1 [r XADD mystream * item 1 value a]
         set id2 [r XADD mystream * item 2 value b]

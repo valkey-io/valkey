@@ -1547,32 +1547,77 @@ void addReplyNullArray(client *c) {
  * piece; the limit bounds the additional copy and stack usage. */
 #define BULK_REPLY_FUSE_LIMIT 512
 
+static size_t formatBulkReply(char *buf, const void *p, size_t len) {
+    char *dst = buf;
+    if (len < OBJ_SHARED_BULKHDR_LEN) {
+        /* Reuse the shared "$<len>\r\n" strings for small lengths. */
+        size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+        memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
+        dst += hdr_len;
+    } else {
+        *dst++ = '$';
+        dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
+        *dst++ = '\r';
+        *dst++ = '\n';
+    }
+    memcpy(dst, p, len);
+    dst += len;
+    *dst++ = '\r';
+    *dst++ = '\n';
+    return dst - buf;
+}
+
 static void _addReplyBulkCBufferFused(client *c, const void *p, size_t len) {
     if (len <= BULK_REPLY_FUSE_LIMIT) {
         /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
         char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
-        char *dst = buf;
-        if (len < OBJ_SHARED_BULKHDR_LEN) {
-            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
-            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
-            dst += hdr_len;
-        } else {
-            *dst++ = '$';
-            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
-            *dst++ = '\r';
-            *dst++ = '\n';
-        }
-        memcpy(dst, p, len);
-        dst += len;
-        *dst++ = '\r';
-        *dst++ = '\n';
-        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
+        size_t bytes = formatBulkReply(buf, p, len);
+        _addReplyToBufferOrList(c, buf, bytes);
         return;
     }
     _addReplyLongLongWithPrefix(c, len, '$');
     _addReplyToBufferOrList(c, p, len);
     _addReplyToBufferOrList(c, "\r\n", 2);
+}
+
+/* A suppressed reply still needs to finish the surrounding iteration. */
+void replyBatchInit(replyBatch *batch, client *c) {
+    batch->wpc = prepareClientForFutureWrites(c);
+    batch->used = 0;
+}
+
+/* Only complete RESP elements are buffered. Keep accounting and routing
+ * in the same path as a single bulk reply. */
+void replyBatchFlush(replyBatch *batch) {
+    if (!batch->used) return;
+    _addReplyToBufferOrList((client *)batch->wpc, batch->buf, batch->used);
+    batch->used = 0;
+}
+
+/* Route a group of small elements through the usual output accounting
+ * together. Keep large payloads on the existing split-write path. */
+void replyBatchAddBulk(replyBatch *batch, const void *p, size_t len) {
+    if (!batch->wpc) return;
+    if (len > BULK_REPLY_FUSE_LIMIT) {
+        replyBatchFlush(batch);
+        addWritePreparedReplyBulkCBuffer(batch->wpc, p, len);
+        return;
+    }
+    if (sizeof(batch->buf) - batch->used < len + LONG_STR_SIZE + 5) replyBatchFlush(batch);
+    batch->used += formatBulkReply(batch->buf + batch->used, p, len);
+}
+
+/* Stream entries nest arrays of fields and values inside the result. */
+void replyBatchAddArrayLen(replyBatch *batch, long length) {
+    if (!batch->wpc) return;
+    serverAssert(length >= 0);
+    if (sizeof(batch->buf) - batch->used < LONG_STR_SIZE + 3) replyBatchFlush(batch);
+    char *dst = batch->buf + batch->used;
+    *dst++ = '*';
+    dst += ll2string(dst, LONG_STR_SIZE, length);
+    *dst++ = '\r';
+    *dst++ = '\n';
+    batch->used = dst - batch->buf;
 }
 
 /* Try to avoid whole bulk string copy to a reply buffer

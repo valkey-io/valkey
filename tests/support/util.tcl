@@ -722,6 +722,15 @@ proc process_is_alive pid {
     }
 }
 
+# Wait for the process to exit.
+proc wait_for_process_exit {pid} {
+    wait_for_condition [expr {$::valgrind ? 1200 : 100}] 100 {
+        ![process_is_alive $pid]
+    } else {
+        fail "Process $pid did not exit"
+    }
+}
+
 # Return true if the specified process is paused by pause_process.
 proc process_is_paused pid {
     return [string match {*T*} [lindex [exec ps j $pid] 16]]

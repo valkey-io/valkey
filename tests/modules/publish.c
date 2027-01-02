@@ -52,6 +52,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx,"publish.shard",cmd_publish_shard,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"publish.busy",cmd_publish_classic,"allow-busy",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"publish.busy_multi",cmd_publish_classic_multi,"allow-busy",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
         
     return VALKEYMODULE_OK;
 }

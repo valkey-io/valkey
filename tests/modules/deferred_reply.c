@@ -63,6 +63,30 @@ static int OnKeyspaceNotification(ValkeyModuleCtx *ctx, int type,
     return VALKEYMODULE_OK;
 }
 
+static ValkeyModuleString *keymiss_channel = NULL;
+
+/* Publishes the missed key, before the command that missed it adds its reply. */
+static int OnKeyMiss(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    VALKEYMODULE_NOT_USED(type);
+    VALKEYMODULE_NOT_USED(event);
+
+    if (!keymiss_channel) return VALKEYMODULE_OK;
+    ValkeyModule_PublishMessage(ctx, keymiss_channel, key);
+    ValkeyModule_FreeString(NULL, keymiss_channel);
+    keymiss_channel = NULL;
+    return VALKEYMODULE_OK;
+}
+
+/* DEFERRED_REPLY.PUBLISH_KEYMISS <channel> – the next key miss publishes the
+ * key on <channel>. */
+static int CmdPublishKeyMiss(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    if (keymiss_channel) ValkeyModule_FreeString(NULL, keymiss_channel);
+    keymiss_channel = ValkeyModule_CreateStringFromString(NULL, argv[1]);
+    ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    return VALKEYMODULE_OK;
+}
+
 /* DEFERRED_REPLY.ARM – arms the notification handler so the next
  * NOTIFY_STRING event blocks the client. */
 static int CmdArm(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -84,7 +108,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
                                                OnKeyspaceNotification) != VALKEYMODULE_OK)
         return VALKEYMODULE_ERR;
 
+    if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_KEY_MISS, OnKeyMiss) != VALKEYMODULE_OK)
+        return VALKEYMODULE_ERR;
+
     if (ValkeyModule_CreateCommand(ctx, "deferred_reply.arm", CmdArm, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "deferred_reply.publish_keymiss", CmdPublishKeyMiss, "", 0, 0, 0) ==
+        VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

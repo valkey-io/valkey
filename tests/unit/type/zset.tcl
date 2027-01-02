@@ -941,6 +941,86 @@ start_server {tags {"zset"}} {
             }
         }
 
+        foreach {min max removed remaining} {
+            5     +inf  0  {a 1 b 2 c 2 d 2 e 3.5 f 4}
+            2     (2    0  {a 1 b 2 c 2 d 2 e 3.5 f 4}
+            4     1     0  {a 1 b 2 c 2 d 2 e 3.5 f 4}
+            3.5   3.5   1  {a 1 b 2 c 2 d 2 f 4}
+            -inf  2     4  {e 3.5 f 4}
+            2     2     3  {a 1 e 3.5 f 4}
+            (1    (4    4  {a 1 f 4}
+            (2    +inf  2  {a 1 b 2 c 2 d 2}
+            -inf  +inf  6  {}
+        } {
+            test "ZREMRANGEBYSCORE $min $max removes complete pairs - $encoding" {
+                r del zset
+                r zadd zset 1 a 2 d 2 b 2 c 3.5 e 4 f
+                assert_encoding $encoding zset
+
+                assert_equal $removed [r zremrangebyscore zset $min $max]
+                assert_equal $remaining [r zrange zset 0 -1 withscores]
+                assert_equal [expr {6 - $removed}] [r zcard zset]
+                assert_equal [expr {$removed != 6}] [r exists zset]
+            }
+        }
+
+        foreach {min max removed remaining} {
+            {[g}  +     0  {a 0 b 0 c 0 d 0 e 0 f 0}
+            {[c}  (c    0  {a 0 b 0 c 0 d 0 e 0 f 0}
+            {[e}  {[b}  0  {a 0 b 0 c 0 d 0 e 0 f 0}
+            {[d}  {[d}  1  {a 0 b 0 c 0 e 0 f 0}
+            -     (c    2  {c 0 d 0 e 0 f 0}
+            {[b}  {[d}  3  {a 0 e 0 f 0}
+            (b    (f    3  {a 0 b 0 f 0}
+            (c    +     3  {a 0 b 0 c 0}
+            -     +     6  {}
+        } {
+            test "ZREMRANGEBYLEX $min $max removes complete pairs - $encoding" {
+                r del zset
+                r zadd zset 0 f 0 a 0 b 0 e 0 c 0 d
+                assert_encoding $encoding zset
+
+                assert_equal $removed [r zremrangebylex zset $min $max]
+                assert_equal $remaining [r zrange zset 0 -1 withscores]
+                assert_equal [expr {6 - $removed}] [r zcard zset]
+                assert_equal [expr {$removed != 6}] [r exists zset]
+            }
+        }
+
+        test "ZREMRANGEBYSCORE removes the only member - $encoding" {
+            r del zset
+            r zadd zset 2 a
+            assert_encoding $encoding zset
+
+            assert_equal 1 [r zremrangebyscore zset 2 2]
+            assert_equal 0 [r exists zset]
+        }
+
+        test "ZREMRANGEBYLEX removes the only member - $encoding" {
+            r del zset
+            r zadd zset 0 a
+            assert_encoding $encoding zset
+
+            assert_equal 1 [r zremrangebylex zset {[a} {[a}]
+            assert_equal 0 [r exists zset]
+        }
+
+        test "Sorted set remains usable after successive range deletions - $encoding" {
+            r del zset
+            r zadd zset 1 a 2 b 2 c 2 d 3 e 4 f 5 g
+            assert_encoding $encoding zset
+
+            assert_equal 3 [r zremrangebyscore zset 2 2]
+            assert_equal {a 1 e 3 f 4 g 5} [r zrange zset 0 -1 withscores]
+
+            assert_equal 2 [r zremrangebyscore zset 4 +inf]
+            assert_equal {a 1 e 3} [r zrange zset 0 -1 withscores]
+
+            assert_equal 1 [r zadd zset 2 c]
+            assert_equal 3 [r zcard zset]
+            assert_equal {a 1 c 2 e 3} [r zrange zset 0 -1 withscores]
+        }
+
         test "ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANGESTORE BYLEX with mixed scores - $encoding" {
             # Forward starts at the first element >= min, reverse at the last element <= max.
             foreach {members cmd a b limit expected} {

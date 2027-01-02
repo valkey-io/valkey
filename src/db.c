@@ -124,7 +124,14 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_hits++;
         /* TODO: Use separate hits stats for WRITE */
     } else {
-        if (!(flags & (LOOKUP_NONOTIFY | LOOKUP_WRITE))) notifyKeyspaceEvent(NOTIFY_KEY_MISS, "keymiss", key, db->id);
+        /* Notify keymiss only when keymiss events are enabled or a module can
+         * observe them. Otherwise notifyKeyspaceEvent() still runs the module
+         * notification and deferred-reply bookkeeping for every miss. */
+        if (!(flags & (LOOKUP_NONOTIFY | LOOKUP_WRITE)) &&
+            ((server.notify_keyspace_events & NOTIFY_KEY_MISS) ||
+             moduleNotifyKeyspaceSubscribersCnt() > 0)) {
+            notifyKeyspaceEvent(NOTIFY_KEY_MISS, "keymiss", key, db->id);
+        }
         if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_misses++;
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
@@ -133,7 +140,10 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
      * on purpose, so misses are counted by design: a repeatedly-probed key that
      * isn't there is still real load, and is what makes key creation visible.
      * HOTKEYS GET can therefore list a key that does not exist. */
-    hotkeysRecordLookup(key, db->id, flags);
+    /* Hot-key detection is disabled by default (hotkeys-top-k is 0), and
+     * hotkeysRecordLookup() would only re-check that. Skip the cross-module
+     * call on every lookup while detection is off. */
+    if (hotkeysEnabled()) hotkeysRecordLookup(key, db->id, flags);
 
     return val;
 }

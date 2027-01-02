@@ -30,6 +30,8 @@
 #include "server.h"
 #include "module.h"
 
+extern int ProcessingEventsWhileBlocked;
+
 /* ================================ MULTI/EXEC ============================== */
 
 /* Client state initialization for MULTI/EXEC */
@@ -362,6 +364,7 @@ void execCommand(client *c) {
     unwatchAllKeys(c); /* Unwatch ASAP otherwise we'll waste CPU cycles */
 
     server.in_exec = 1;
+    server.in_exec_depth = ProcessingEventsWhileBlocked;
 
     orig_argv = c->argv;
     orig_argv_len = c->argv_len;

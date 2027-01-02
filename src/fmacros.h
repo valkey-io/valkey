@@ -56,6 +56,14 @@
  * On NetBSD, _XOPEN_SOURCE undefines _NETBSD_SOURCE and
  * thus hides inet_aton, etc.
  */
+#elif defined(__QNX__)
+/*
+ * QNX's <sys/platform.h> rejects _XOPEN_SOURCE without a version, and a
+ * versioned one hides the BSD and QNX calls. _QNX_SOURCE exposes everything.
+ */
+#ifndef _QNX_SOURCE
+#define _QNX_SOURCE
+#endif
 #elif !defined(__NetBSD__)
 #define _XOPEN_SOURCE
 #endif

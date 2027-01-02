@@ -766,7 +766,7 @@ static void luaProcessReplyError(const char *err, lua_State *lua) {
             const char *err_prefix = "ACL failure in script: ";
             size_t err_len = strlen(err_prefix) + strlen(err + strlen("NOPERM ")) + 1;
             char *err_msg = ValkeyModule_Alloc(err_len * sizeof(char));
-            bzero(err_msg, err_len);
+            memset(err_msg, 0, err_len);
             strcpy(err_msg, err_prefix);
             strcat(err_msg, err + strlen("NOPERM "));
             luaPushError(lua, err_msg);

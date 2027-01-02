@@ -19,6 +19,13 @@
  *         ret
  */
 
+#ifdef __QNX__
+/* QNX's <net/netbyte.h> defines these names as macros. */
+#undef bswap16
+#undef bswap32
+#undef bswap64
+#endif
+
 static inline uint16_t bswap16(uint16_t x) {
     return ((x & 0xFF00U) >> 8) |
            ((x & 0x00FFU) << 8);

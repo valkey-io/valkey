@@ -65,6 +65,17 @@ start_server {
             assert_equal [lrange $result 5 9] [r sort tosort BY weight_* LIMIT 5 5]
         } {} {cluster:skip}
 
+        test "$title: SORT with limit and no BY" {
+            assert_equal [lrange [lsort -integer $result] 5 9] [r sort tosort LIMIT 5 5]
+            assert_equal [lrange [lsort -integer -decreasing $result] 5 9] [r sort tosort DESC LIMIT 5 5]
+            assert_equal [lrange [lsort $result] 5 9] [r sort tosort ALPHA LIMIT 5 5]
+            assert_equal {} [r sort tosort LIMIT 0 0]
+            assert_equal {} [r sort tosort LIMIT $num 5]
+            test_defer {r del out:{tosort}}
+            assert_equal 5 [r sort tosort LIMIT 5 5 STORE out:{tosort}]
+            assert_equal [lrange [lsort -integer $result] 5 9] [r lrange out:{tosort} 0 -1]
+        }
+
         test "$title: SORT BY hash field" {
             assert_equal $result [r sort tosort BY wobj_*->weight]
         } {} {cluster:skip}

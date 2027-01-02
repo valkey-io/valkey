@@ -691,6 +691,26 @@ typedef struct {
 #define TRIM_STRATEGY_MAXLEN 1
 #define TRIM_STRATEGY_MINID 2
 
+/* Use each node's last ID because the stream's last_id can be lower in
+ * restored streams. An ID equal to the cutoff must survive MINID. */
+bool streamAllNodesBeforeID(stream *s, streamID *id) {
+    raxIterator check;
+    raxStart(&check, s->rax);
+    raxSeek(&check, "^", NULL, 0);
+    bool all_before = true;
+    while (raxNext(&check)) {
+        streamID primary_id, node_last_id = {0, 0};
+        streamDecodeID(check.key, &primary_id);
+        lpGetEdgeStreamID(check.data, 0, &primary_id, &node_last_id);
+        if (streamCompareID(&node_last_id, id) >= 0) {
+            all_before = false;
+            break;
+        }
+    }
+    raxStop(&check);
+    return all_before;
+}
+
 /* Trim the stream 's' according to args->trim_strategy, and return the
  * number of elements removed from the stream. The 'approx' option, if non-zero,
  * specifies that the trimming must be performed in a approximated way in
@@ -723,7 +743,17 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
 
     if (trim_strategy == TRIM_STRATEGY_NONE) return 0;
     if (trim_strategy == TRIM_STRATEGY_MAXLEN && s->length <= maxlen) return 0;
-    if (trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0 && !approx && limit == 0) {
+    /* An empty radix tree needs no work. Retained nodes must still be
+     * examined by the normal MINID trim path. */
+    if (s->length == 0 && raxSize(s->rax) == 0) return 0;
+
+    bool within_limit = limit == 0 || s->length <= (uint64_t)limit;
+    bool trim_all = trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0;
+    if (within_limit && trim_strategy == TRIM_STRATEGY_MINID && streamCompareID(&s->last_id, id) < 0) {
+        trim_all = streamAllNodesBeforeID(s, id);
+    }
+    if (trim_all && within_limit) {
+        /* No nodes need to survive, so avoid removing them one by one. */
         int64_t deleted = s->length;
         raxFreeWithCallback(s->rax, lpFreeVoid);
         s->rax = raxNew();

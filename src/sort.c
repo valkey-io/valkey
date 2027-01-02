@@ -144,7 +144,7 @@ noobj:
  * pass sorting parameters via the global 'server' structure */
 int sortCompare(const void *s1, const void *s2) {
     const serverSortObject *so1 = s1, *so2 = s2;
-    int cmp;
+    int cmp = 0;
 
     if (!server.sort_alpha) {
         /* Numeric sorting. Here it's trivial as we precomputed scores */
@@ -162,13 +162,10 @@ int sortCompare(const void *s1, const void *s2) {
         /* Alphanumeric sorting */
         if (server.sort_bypattern) {
             if (!so1->u.cmpobj || !so2->u.cmpobj) {
-                /* At least one compare object is NULL */
-                if (so1->u.cmpobj == so2->u.cmpobj)
-                    cmp = 0;
-                else if (so1->u.cmpobj == NULL)
-                    cmp = -1;
-                else
-                    cmp = 1;
+                /* At least one compare object is NULL. A missing value sorts
+                 * first; if both are missing, cmp stays 0 and the tie is
+                 * broken on the elements below. */
+                if (so1->u.cmpobj != so2->u.cmpobj) cmp = (so1->u.cmpobj == NULL) ? -1 : 1;
             } else {
                 /* We have both the objects, compare them. */
                 if (server.sort_store) {
@@ -179,8 +176,10 @@ int sortCompare(const void *s1, const void *s2) {
                     cmp = strcoll(objectGetVal(so1->u.cmpobj), objectGetVal(so2->u.cmpobj));
                 }
             }
-        } else {
-            /* Compare elements directly. */
+        }
+        if (cmp == 0) {
+            /* Compare elements directly, or break ties when BY values compare
+             * equal (including when both are NULL) so SORT is deterministic. */
             if (server.sort_store) {
                 cmp = compareStringObjects(so1->obj, so2->obj);
             } else {

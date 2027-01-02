@@ -898,6 +898,65 @@ TEST_F(RaxTest, raxRegressionTest6) {
     raxFree(rax_tree);
 }
 
+/* Verify raxAllocSize() matches zmalloc_used_memory() across compressed-node
+ * splits (Algo 1 & Algo 2), NULL/non-NULL value transitions, raxTryInsert(),
+ * deletion shrinking, and recompression. */
+TEST_F(RaxTest, raxAllocSizeTracking) {
+    size_t used_memory_before = zmalloc_used_memory();
+    rax *t = raxNew();
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+    const char *keys[] = {"annibale", "annientare", "annibali", "ago",
+                          "ciao", "anni", "foo", "foobar",
+                          "footer", "first", "", "a",
+                          "ab", "abc", "abcd", "abx"};
+    size_t nkeys = sizeof(keys) / sizeof(keys[0]);
+
+    for (size_t i = 0; i < nkeys; i++) {
+        unsigned char *k = (unsigned char *)keys[i];
+        size_t klen = strlen(keys[i]);
+        void *old = nullptr;
+
+        EXPECT_EQ(raxInsert(t, k, klen, nullptr, nullptr), 1);
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+        EXPECT_EQ(raxInsert(t, k, klen, nullptr, nullptr), 0);
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+        old = (void *)(uintptr_t)0xdead;
+        EXPECT_EQ(raxTryInsert(t, k, klen, (void *)(uintptr_t)(i + 1), &old), 0);
+        EXPECT_EQ(old, nullptr);
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+        EXPECT_EQ(raxInsert(t, k, klen, (void *)(uintptr_t)(i + 1), &old), 0);
+        EXPECT_EQ(old, nullptr);
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+        EXPECT_EQ(raxInsert(t, k, klen, nullptr, &old), 0);
+        EXPECT_EQ(old, (void *)(uintptr_t)(i + 1));
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+
+        EXPECT_EQ(raxInsert(t, k, klen, (void *)(uintptr_t)(i + 100), &old), 0);
+        EXPECT_EQ(old, nullptr);
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+    }
+
+    for (size_t i = nkeys; i > 0; i--) {
+        unsigned char *k = (unsigned char *)keys[i - 1];
+        size_t klen = strlen(keys[i - 1]);
+        void *old = nullptr;
+
+        EXPECT_EQ(raxRemove(t, k, klen, &old), 1);
+        EXPECT_EQ(old, (void *)(uintptr_t)(i - 1 + 100));
+        EXPECT_EQ(raxAllocSize(t) + used_memory_before, zmalloc_used_memory());
+    }
+
+    EXPECT_EQ(raxSize(t), 0u);
+    raxFree(t);
+    EXPECT_EQ(zmalloc_used_memory(), used_memory_before);
+}
+
 /* This is a benchmark test for rax performance.
  * To run this test explicitly, use:
  *   ./src/unit/valkey-unit-gtests --gtest_filter=RaxTest.DISABLED_raxBenchmark --gtest_also_run_disabled_tests

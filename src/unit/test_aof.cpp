@@ -18,6 +18,7 @@
 
 extern "C" {
 #include "allocator_defrag.h"
+#include "bio.h"
 #include "functions.h"
 #include "scripting_engine.h"
 #include "server.h"
@@ -552,4 +553,71 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     server.aof_manifest = NULL;
     server.aof_dirname = old_dirname;
     server.aof_fsync = old_fsync;
+}
+
+static monotime fake_monotonic_us;
+
+static monotime getFakeMonotonicUs(void) {
+    return fake_monotonic_us;
+}
+
+/* With everysec, the time since the last fsync must not be measured with the
+ * wall clock. If that is set back, no fsync would be requested until it has
+ * caught up. */
+TEST(AofFlushTest, everysecFsyncsAfterWallClockStepsBack) {
+    setupAofLoadEnv();
+    bioInit();
+
+    char filepath[] = "/tmp/valkey-aof-everysec-XXXXXX";
+    server.aof_fd = mkstemp(filepath);
+    ASSERT_NE(server.aof_fd, -1);
+    int old_fsync = server.aof_fsync;
+    server.aof_fsync = AOF_FSYNC_EVERYSEC;
+    monotime (*old_get_monotonic_us)(void) = getMonotonicUs;
+    getMonotonicUs = getFakeMonotonicUs;
+    fake_monotonic_us = 3600 * 1000000ULL;
+    server.mstime = mstime() + 2000;
+
+    const char cmd[] = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    const off_t len = sizeof(cmd) - 1;
+
+    /* More than a second since the start, so this write is fsynced at once. */
+    server.aof_buf = sdscatlen(server.aof_buf, cmd, len);
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_last_incr_size, len);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, len);
+
+    /* The wall clock goes back by 20 seconds. Half a second later it's too
+     * early for the next fsync. */
+    server.mstime -= 20000;
+    server.mstime += 500;
+    fake_monotonic_us += 500 * 1000;
+    server.aof_buf = sdscatlen(server.aof_buf, cmd, len);
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_last_incr_size, 2 * len);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, len);
+
+    /* A full second after the last fsync, with nothing new to write. */
+    server.mstime += 500;
+    fake_monotonic_us += 500 * 1000;
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, 2 * len);
+
+    /* The same for a write that comes a second after that. */
+    server.mstime += 1000;
+    fake_monotonic_us += 1000 * 1000;
+    server.aof_buf = sdscatlen(server.aof_buf, cmd, len);
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_last_incr_size, 3 * len);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, 3 * len);
+
+    getMonotonicUs = old_get_monotonic_us;
+    server.aof_fsync = old_fsync;
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    unlink(filepath);
 }

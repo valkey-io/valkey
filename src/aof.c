@@ -1118,7 +1118,7 @@ int openNewIncrAofForAppend(void) {
      * is already synced at this point so fsync doesn't matter. */
     if (server.aof_fd != -1) {
         aof_background_fsync_and_close(server.aof_fd);
-        server.aof_last_fsync = server.mstime;
+        server.aof_last_fsync = getMonotonicUs();
     }
     server.aof_fd = newfd;
 
@@ -1251,7 +1251,7 @@ void stopAppendOnly(void) {
         if (valkey_fsync(server.aof_fd) == -1) {
             serverLog(LL_WARNING, "Fail to fsync the AOF file: %s", strerror(errno));
         } else {
-            server.aof_last_fsync = server.mstime;
+            server.aof_last_fsync = getMonotonicUs();
         }
         close(server.aof_fd);
     }
@@ -1319,7 +1319,7 @@ int startAppendOnly(void) {
             return C_ERR;
         }
     }
-    server.aof_last_fsync = server.mstime;
+    server.aof_last_fsync = getMonotonicUs();
     /* If AOF fsync error in bio job, we just ignore it and log the event. */
     int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
     if (aof_bio_fsync_status == C_ERR) {
@@ -1444,7 +1444,7 @@ int restartAOFWithSyncRdb(void) {
     server.aof_lastbgrewrite_status = C_OK;
     server.stat_aofrw_consecutive_failures = 0;
 
-    server.aof_last_fsync = server.mstime;
+    server.aof_last_fsync = getMonotonicUs();
     server.aof_last_incr_size = 0;
     server.aof_last_incr_fsync_offset = 0;
     server.aof_rewrite_base_size = getAppendOnlyFileSize(new_base_filename, NULL);
@@ -1819,7 +1819,7 @@ static void processAofBioFlushResult(void) {
         server.aof_current_size += nwritten;
         server.aof_last_incr_size += nwritten;
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-        server.aof_last_fsync = server.mstime;
+        server.aof_last_fsync = getMonotonicUs();
         server.aof_bio_flush_hdr.checksum = atomic_load_explicit(&server.aof_bio_flush_checksum, memory_order_relaxed);
         aofHeaderWritten(&server.aof_bio_flush_hdr);
         /* Like the synchronous path: a write that succeeds clears an earlier
@@ -1954,7 +1954,7 @@ void flushAppendOnlyFile(int force) {
          * stop write commands before fsync called in one second,
          * the data in page cache cannot be flushed in time. */
         if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.aof_last_incr_fsync_offset != server.aof_last_incr_size &&
-            server.mstime - server.aof_last_fsync >= 1000 && !(sync_in_progress = aofFsyncInProgress())) {
+            elapsedMs(server.aof_last_fsync) >= 1000 && !(sync_in_progress = aofFsyncInProgress())) {
             goto try_fsync;
 
             /* Check if we need to do fsync even the aof buffer is empty,
@@ -1987,9 +1987,9 @@ void flushAppendOnlyFile(int force) {
             if (server.aof_flush_postponed_start == 0) {
                 /* No previous write postponing, remember that we are
                  * postponing the flush and return. */
-                server.aof_flush_postponed_start = server.mstime;
+                server.aof_flush_postponed_start = getMonotonicUs();
                 return;
-            } else if (server.mstime - server.aof_flush_postponed_start < 2000) {
+            } else if (elapsedMs(server.aof_flush_postponed_start) < 2000) {
                 /* We were already waiting for fsync to finish, but for less
                  * than two seconds this is still ok. Postpone again. */
                 return;
@@ -2208,14 +2208,14 @@ try_fsync:
         latencyTraceIfNeeded(aof, aof_fsync_always, latency);
 
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-        server.aof_last_fsync = server.mstime;
+        server.aof_last_fsync = getMonotonicUs();
         atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
-    } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
+    } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && elapsedMs(server.aof_last_fsync) >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
             server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         }
-        server.aof_last_fsync = server.mstime;
+        server.aof_last_fsync = getMonotonicUs();
     }
 }
 

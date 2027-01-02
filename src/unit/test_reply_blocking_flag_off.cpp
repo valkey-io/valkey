@@ -30,7 +30,7 @@ class ReplyBlockingFlagOffTest : public ::testing::Test {
     int old_bio_offload;
     int old_aof_flush_sleep;
     mstime_t old_mstime;
-    mstime_t old_aof_last_fsync;
+    monotime old_aof_last_fsync;
     long long old_aof_current_size;
     long long old_aof_last_incr_size;
     long long old_aof_last_incr_fsync_offset;
@@ -100,7 +100,8 @@ class ReplyBlockingFlagOffTest : public ::testing::Test {
         server.aof_last_incr_fsync_offset = 0;
         /* A background fsync is not due (avoids touching the bio threads). */
         server.mstime = 1000000;
-        server.aof_last_fsync = server.mstime;
+        monotonicInit();
+        server.aof_last_fsync = getMonotonicUs();
         /* Commands since the last beforeSleep: still in the in-memory buffer. */
         server.aof_buf = sdsnew("*1\r\n$4\r\nPING\r\n");
     }

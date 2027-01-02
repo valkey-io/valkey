@@ -1430,6 +1430,7 @@ class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
 
     void SetUp() override {
         FullReplyBlockingTest::SetUp();
+        monotonicInit();
         static bool bio_started = false;
         if (!bio_started) {
             bioInit();
@@ -1546,7 +1547,7 @@ TEST_F(ReplyBlockingEnableFlushTest, EnablingAppendfsyncAlwaysSyncsEverysecData)
     server.aof_fsync = AOF_FSYNC_EVERYSEC;
     replyBlockingReset();
     ASSERT_FALSE(isReplyBlockingEnabled());
-    server.aof_last_fsync = server.mstime - 100; /* last background fsync 100 ms ago */
+    server.aof_last_fsync = getMonotonicUs(); /* the last background fsync was just now */
 
     server.primary_repl_offset = 100;
     server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");

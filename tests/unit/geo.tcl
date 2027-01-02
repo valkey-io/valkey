@@ -239,6 +239,27 @@ start_server {tags {"geo"}} {
         assert_equal 0 [r exists range_check]
     }
 
+    test {GEO commands treat scores that are not a valid geohash as undecodable} {
+        r del g
+        # Scores outside the uint64_t range cannot be converted to a geohash.
+        # 18446744073709549568 is the largest double below 2^64.
+        r zadd g -5 neg 1e30 big 18446744073709551616 two64 18446744073709549568 below64 4503599627370495 maxvalid 0 zero
+        foreach m {neg big two64} {
+            assert_equal {{}} [r geopos g $m]
+            assert_equal {{}} [r geohash g $m]
+            # The undecodable member is checked as either argument.
+            assert_equal {} [r geodist g maxvalid $m]
+            assert_equal {} [r geodist g $m maxvalid]
+            assert_error "*not a valid geohash*" {r geosearch g frommember $m byradius 10 km}
+        }
+        # Score 0 is a valid geohash too, as are the largest valid geohash and
+        # the largest double below 2^64.
+        foreach m {maxvalid below64 zero} {
+            assert {[llength [lindex [r geopos g $m] 0]] == 2}
+            assert {[r geodist g $m $m] eq "0.0000"}
+        }
+    }
+
     test {GEOADD multi add} {
         r geoadd nyc -73.9733487 40.7648057 "central park n/q/r" -73.9903085 40.7362513 "union square" -74.0131604 40.7126674 "wtc one" -73.7858139 40.6428986 "jfk" -73.9375699 40.7498929 "q4" -73.9564142 40.7480973 4545
     } {6}

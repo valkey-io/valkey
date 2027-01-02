@@ -6,109 +6,136 @@
 
 #include "generated_wrappers.hpp"
 
-#include <algorithm>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
 
 extern "C" {
 #include "pqsort.h"
+#include "zmalloc.h"
 }
 
-namespace {
-
 /* Covers swaptype == 1 (aligned multiple of sizeof(long), != sizeof(long)). */
-struct LongPair {
+typedef struct {
     long key;
     long aux;
-
-    bool operator==(const LongPair &other) const {
-        return key == other.key;
-    }
-};
+} LongPair;
 
 /* Covers swaptype == 2 (size not a multiple of sizeof(long) on 32- and 64-bit). */
-struct ByteElem {
+typedef struct {
     uint8_t bytes[5];
+} ByteElem;
 
-    uint32_t key() const {
-        return (static_cast<uint32_t>(bytes[0]) << 24) |
-               (static_cast<uint32_t>(bytes[1]) << 16) |
-               (static_cast<uint32_t>(bytes[2]) << 8) |
-               static_cast<uint32_t>(bytes[3]);
-    }
+typedef struct {
+    size_t l;
+    size_t r;
+} IndexRange;
 
-    static ByteElem fromKey(uint32_t k) {
-        ByteElem e;
-        e.bytes[0] = static_cast<uint8_t>((k >> 24) & 0xff);
-        e.bytes[1] = static_cast<uint8_t>((k >> 16) & 0xff);
-        e.bytes[2] = static_cast<uint8_t>((k >> 8) & 0xff);
-        e.bytes[3] = static_cast<uint8_t>(k & 0xff);
-        e.bytes[4] = static_cast<uint8_t>(k & 0xff);
-        return e;
-    }
+static uint32_t byteElemKey(const ByteElem *e) {
+    return ((uint32_t)e->bytes[0] << 24) |
+           ((uint32_t)e->bytes[1] << 16) |
+           ((uint32_t)e->bytes[2] << 8) |
+           (uint32_t)e->bytes[3];
+}
 
-    bool operator==(const ByteElem &other) const {
-        return key() == other.key();
-    }
-};
+static ByteElem byteElemFromKey(uint32_t k, uint8_t payload) {
+    ByteElem e;
+    e.bytes[0] = (uint8_t)((k >> 24) & 0xff);
+    e.bytes[1] = (uint8_t)((k >> 16) & 0xff);
+    e.bytes[2] = (uint8_t)((k >> 8) & 0xff);
+    e.bytes[3] = (uint8_t)(k & 0xff);
+    e.bytes[4] = payload;
+    return e;
+}
 
 static size_t g_cmp_count = 0;
 
 static int cmpInt(const void *a, const void *b) {
     g_cmp_count++;
-    int va = *static_cast<const int *>(a);
-    int vb = *static_cast<const int *>(b);
+    int va = *(const int *)a;
+    int vb = *(const int *)b;
     return (va > vb) - (va < vb);
 }
 
 static int cmpLong(const void *a, const void *b) {
     g_cmp_count++;
-    long va = *static_cast<const long *>(a);
-    long vb = *static_cast<const long *>(b);
+    long va = *(const long *)a;
+    long vb = *(const long *)b;
     return (va > vb) - (va < vb);
 }
 
 static int cmpLongPair(const void *a, const void *b) {
     g_cmp_count++;
-    long va = static_cast<const LongPair *>(a)->key;
-    long vb = static_cast<const LongPair *>(b)->key;
+    long va = ((const LongPair *)a)->key;
+    long vb = ((const LongPair *)b)->key;
     return (va > vb) - (va < vb);
+}
+
+static int cmpLongPairFull(const void *a, const void *b) {
+    const LongPair *pa = (const LongPair *)a;
+    const LongPair *pb = (const LongPair *)b;
+    if (pa->key != pb->key) return (pa->key > pb->key) - (pa->key < pb->key);
+    return (pa->aux > pb->aux) - (pa->aux < pb->aux);
 }
 
 static int cmpByteElem(const void *a, const void *b) {
     g_cmp_count++;
-    uint32_t va = static_cast<const ByteElem *>(a)->key();
-    uint32_t vb = static_cast<const ByteElem *>(b)->key();
+    uint32_t va = byteElemKey((const ByteElem *)a);
+    uint32_t vb = byteElemKey((const ByteElem *)b);
     return (va > vb) - (va < vb);
 }
 
-template <typename T>
-static void checkMatchesQsort(const std::vector<T> &input,
+static int cmpByteElemFull(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(ByteElem));
+}
+
+static void checkMatchesQsort(const void *input,
+                              size_t n,
+                              size_t es,
+                              int (*cmp)(const void *, const void *),
+                              int (*full_cmp)(const void *, const void *),
                               size_t lrange,
-                              size_t rrange,
-                              int (*cmp)(const void *, const void *)) {
-    std::vector<T> got = input;
-    std::vector<T> expected = input;
+                              size_t rrange) {
+    size_t total_bytes = n * es;
+    unsigned char *got = (unsigned char *)zmalloc(total_bytes > 0 ? total_bytes : 1);
+    unsigned char *expected = (unsigned char *)zmalloc(total_bytes > 0 ? total_bytes : 1);
+    if (total_bytes > 0) {
+        memcpy(got, input, total_bytes);
+        memcpy(expected, input, total_bytes);
+    }
 
-    pqsort(got.data(), got.size(), sizeof(T), cmp, lrange, rrange);
+    pqsort(got, n, es, cmp, lrange, rrange);
 
-    if (input.size() <= 1 || lrange > rrange || lrange >= input.size()) {
-        ASSERT_EQ(got, input);
+    if (n <= 1 || es == 0 || lrange > rrange || lrange >= n) {
+        if (total_bytes > 0) {
+            EXPECT_EQ(memcmp(got, input, total_bytes), 0);
+        }
+        zfree(got);
+        zfree(expected);
         return;
     }
 
-    qsort(expected.data(), expected.size(), sizeof(T), cmp);
+    qsort(expected, n, es, cmp);
 
-    size_t clamped_r = rrange >= input.size() ? input.size() - 1 : rrange;
+    size_t clamped_r = rrange >= n ? n - 1 : rrange;
     for (size_t i = lrange; i <= clamped_r; i++) {
-        ASSERT_EQ(got[i], expected[i])
-            << "mismatch at index " << i << " for n=" << input.size()
+        EXPECT_EQ(cmp(got + i * es, expected + i * es), 0)
+            << "mismatch at index " << i << " for n=" << n
             << " lrange=" << lrange << " rrange=" << rrange;
     }
+
+    /* Verify whole-array record multiset preservation (including payload bytes),
+     * without requiring stable ordering among equal keys. */
+    qsort(got, n, es, full_cmp);
+    qsort(expected, n, es, full_cmp);
+    EXPECT_EQ(memcmp(got, expected, total_bytes), 0)
+        << "record multiset corrupted for n=" << n << " es=" << es
+        << " lrange=" << lrange << " rrange=" << rrange;
+
+    zfree(got);
+    zfree(expected);
 }
 
 /* McIlroy's online anti-quicksort adversary ("A Killer Adversary for Quicksort",
@@ -116,44 +143,52 @@ static void checkMatchesQsort(const std::vector<T> &input,
  * pseudomedian pivot selection always yields O(1)-size partitions, driving
  * pure quicksort to O(n^2) comparisons and forcing introsort's depth_limit == 0
  * heapsort fallback. */
-struct McIlroyAdversary {
-    static constexpr int kGas = INT_MAX;
-    std::vector<int> val;
+typedef struct {
+    int *val;
+    size_t n;
     int nsolid;
     int candidate;
     size_t comparisons;
+} McIlroyAdversary;
 
-    explicit McIlroyAdversary(size_t n) : val(n, kGas), nsolid(0), candidate(0), comparisons(0) {
+static McIlroyAdversary *g_adversary = NULL;
+
+static void adversaryInit(McIlroyAdversary *adv, size_t n) {
+    adv->val = (int *)zmalloc(n * sizeof(int));
+    for (size_t i = 0; i < n; i++) adv->val[i] = INT_MAX;
+    adv->n = n;
+    adv->nsolid = 0;
+    adv->candidate = 0;
+    adv->comparisons = 0;
+}
+
+static void adversaryFree(McIlroyAdversary *adv) {
+    zfree(adv->val);
+    adv->val = NULL;
+}
+
+static void adversaryFinalizeGas(McIlroyAdversary *adv) {
+    for (size_t i = 0; i < adv->n; i++) {
+        if (adv->val[i] == INT_MAX) adv->val[i] = adv->nsolid++;
     }
-
-    int compare(int x, int y) {
-        comparisons++;
-        if (val[x] == kGas && val[y] == kGas) {
-            if (x == candidate)
-                val[x] = nsolid++;
-            else
-                val[y] = nsolid++;
-        }
-        if (val[x] == kGas)
-            candidate = x;
-        else if (val[y] == kGas)
-            candidate = y;
-        return (val[x] > val[y]) - (val[x] < val[y]);
-    }
-
-    void finalizeGas() {
-        for (int &v : val) {
-            if (v == kGas) v = nsolid++;
-        }
-    }
-};
-
-static McIlroyAdversary *g_adversary = nullptr;
+}
 
 static int cmpAdversary(const void *a, const void *b) {
-    int x = *static_cast<const int *>(a);
-    int y = *static_cast<const int *>(b);
-    return g_adversary->compare(x, y);
+    int x = *(const int *)a;
+    int y = *(const int *)b;
+    McIlroyAdversary *adv = g_adversary;
+    adv->comparisons++;
+    if (adv->val[x] == INT_MAX && adv->val[y] == INT_MAX) {
+        if (x == adv->candidate)
+            adv->val[x] = adv->nsolid++;
+        else
+            adv->val[y] = adv->nsolid++;
+    }
+    if (adv->val[x] == INT_MAX)
+        adv->candidate = x;
+    else if (adv->val[y] == INT_MAX)
+        adv->candidate = y;
+    return (adv->val[x] > adv->val[y]) - (adv->val[x] < adv->val[y]);
 }
 
 static size_t ceilLog2(size_t n) {
@@ -175,87 +210,103 @@ static uint64_t nextRand(uint64_t *state) {
     return x;
 }
 
-} // namespace
-
 class PqsortTest : public ::testing::Test {};
 
 TEST_F(PqsortTest, EntryGuardsAndEdgeCases) {
     /* n == 0 with NULL pointer and various ranges must be a safe no-op. */
-    pqsort(nullptr, 0, sizeof(int), cmpInt, 0, 0);
-    pqsort(nullptr, 0, sizeof(int), cmpInt, 0, static_cast<size_t>(-1));
-    pqsort(nullptr, 0, sizeof(int), cmpInt, 5, 2);
-    pqsort(nullptr, 0, sizeof(int), cmpInt, 10, 20);
+    pqsort(NULL, 0, sizeof(int), cmpInt, 0, 0);
+    pqsort(NULL, 0, sizeof(int), cmpInt, 0, (size_t)-1);
+    pqsort(NULL, 0, sizeof(int), cmpInt, 5, 2);
+    pqsort(NULL, 0, sizeof(int), cmpInt, 10, 20);
+
+    /* es == 0 must be a safe no-op. */
+    int arr[10] = {5, 1, 4, 2, 3, 9, 7, 8, 6, 0};
+    pqsort(arr, 10, 0, cmpInt, 0, 9);
 
     /* n == 1 must leave the element untouched for any range. */
-    std::vector<int> one = {42};
-    checkMatchesQsort(one, 0, 0, cmpInt);
-    checkMatchesQsort(one, 0, 5, cmpInt);
-    checkMatchesQsort(one, 0, static_cast<size_t>(-1), cmpInt);
-    checkMatchesQsort(one, 1, 1, cmpInt);
-    checkMatchesQsort(one, 3, 1, cmpInt);
+    int one[1] = {42};
+    checkMatchesQsort(one, 1, sizeof(int), cmpInt, cmpInt, 0, 0);
+    checkMatchesQsort(one, 1, sizeof(int), cmpInt, cmpInt, 0, 5);
+    checkMatchesQsort(one, 1, sizeof(int), cmpInt, cmpInt, 0, (size_t)-1);
+    checkMatchesQsort(one, 1, sizeof(int), cmpInt, cmpInt, 1, 1);
+    checkMatchesQsort(one, 1, sizeof(int), cmpInt, cmpInt, 3, 1);
 
     /* Empty / out-of-bounds ranges must leave the input untouched. */
-    std::vector<int> arr = {5, 1, 4, 2, 3, 9, 7, 8, 6, 0};
-    checkMatchesQsort(arr, 5, 4, cmpInt);
-    checkMatchesQsort(arr, arr.size(), arr.size(), cmpInt);
-    checkMatchesQsort(arr, arr.size() + 3, arr.size() + 10, cmpInt);
-    checkMatchesQsort(arr, static_cast<size_t>(-1), 0, cmpInt);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 5, 4);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 10, 10);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 13, 20);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, (size_t)-1, 0);
 
     /* rrange >= n (including SIZE_MAX) must clamp to n - 1 without UB. */
-    checkMatchesQsort(arr, 0, arr.size(), cmpInt);
-    checkMatchesQsort(arr, 3, arr.size() + 50, cmpInt);
-    checkMatchesQsort(arr, 0, static_cast<size_t>(-1), cmpInt);
-    checkMatchesQsort(arr, 4, static_cast<size_t>(-1), cmpInt);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 0, 10);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 3, 60);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 0, (size_t)-1);
+    checkMatchesQsort(arr, 10, sizeof(int), cmpInt, cmpInt, 4, (size_t)-1);
 }
 
 TEST_F(PqsortTest, RandomAndStructuredInputsMatchQsort) {
     uint64_t rng = 0x56414c4b4559ULL;
 
-    const std::vector<size_t> sizes = {2, 3, 6, 7, 8, 15, 40, 41, 128, 513, 2048};
+    const size_t sizes[] = {2, 3, 6, 7, 8, 15, 40, 41, 128, 513, 2048};
+    const size_t num_sizes = sizeof(sizes) / sizeof(sizes[0]);
 
-    for (size_t n : sizes) {
-        /* 1. Uniform random, 2. Reversed, 3. Heavy duplicates, 4. All equal. */
-        std::vector<std::vector<int>> patterns(4, std::vector<int>(n));
+    for (size_t si = 0; si < num_sizes; si++) {
+        size_t n = sizes[si];
+        int *patterns[4];
+        for (int p = 0; p < 4; p++) {
+            patterns[p] = (int *)zmalloc(n * sizeof(int));
+        }
+
+        /* 0. Uniform random, 1. Reversed, 2. Heavy duplicates, 3. All equal. */
         for (size_t i = 0; i < n; i++) {
-            patterns[0][i] = static_cast<int>(nextRand(&rng));
-            patterns[1][i] = static_cast<int>(n - i);
-            patterns[2][i] = static_cast<int>(nextRand(&rng) % 5);
+            patterns[0][i] = (int)nextRand(&rng);
+            patterns[1][i] = (int)(n - i);
+            patterns[2][i] = (int)(nextRand(&rng) % 5);
             patterns[3][i] = 77;
         }
 
-        for (const auto &pat : patterns) {
-            /* Fixed boundary ranges + out-of-range rrange. */
-            const std::vector<std::pair<size_t, size_t>> ranges = {
-                {0, 0},
-                {n - 1, n - 1},
-                {0, n - 1},
-                {0, n + 7},
-                {n / 2, static_cast<size_t>(-1)},
-                {n > 10 ? 5 : 0, n > 10 ? 9 : n - 1},
-            };
-            for (const auto &rg : ranges) {
-                checkMatchesQsort(pat, rg.first, rg.second, cmpInt);
+        long *lvec = (long *)zmalloc(n * sizeof(long));
+        LongPair *pvec = (LongPair *)zmalloc(n * sizeof(LongPair));
+        ByteElem *bvec = (ByteElem *)zmalloc(n * sizeof(ByteElem));
+
+        const IndexRange ranges[] = {
+            {0, 0},
+            {n - 1, n - 1},
+            {0, n - 1},
+            {0, n + 7},
+            {n / 2, (size_t)-1},
+            {n > 10 ? (size_t)5 : (size_t)0, n > 10 ? (size_t)9 : n - 1},
+        };
+        const size_t num_ranges = sizeof(ranges) / sizeof(ranges[0]);
+
+        for (int p = 0; p < 4; p++) {
+            const int *pat = patterns[p];
+            for (size_t ri = 0; ri < num_ranges; ri++) {
+                checkMatchesQsort(pat, n, sizeof(int), cmpInt, cmpInt, ranges[ri].l, ranges[ri].r);
             }
 
             /* Random ranges across all swaptype element sizes. */
             for (int trial = 0; trial < 5; trial++) {
                 size_t l = nextRand(&rng) % (n + 2);
                 size_t r = nextRand(&rng) % (n + 5);
-                checkMatchesQsort(pat, l, r, cmpInt);
+                checkMatchesQsort(pat, n, sizeof(int), cmpInt, cmpInt, l, r);
 
-                std::vector<long> lvec(n);
-                std::vector<LongPair> pvec(n);
-                std::vector<ByteElem> bvec(n);
                 for (size_t i = 0; i < n; i++) {
-                    lvec[i] = static_cast<long>(pat[i]);
-                    pvec[i] = {static_cast<long>(pat[i]), static_cast<long>(i)};
-                    bvec[i] = ByteElem::fromKey(static_cast<uint32_t>(pat[i]));
+                    lvec[i] = (long)pat[i];
+                    pvec[i].key = (long)pat[i];
+                    pvec[i].aux = (long)i;
+                    bvec[i] = byteElemFromKey((uint32_t)pat[i], (uint8_t)(i & 0xff));
                 }
-                checkMatchesQsort(lvec, l, r, cmpLong);
-                checkMatchesQsort(pvec, l, r, cmpLongPair);
-                checkMatchesQsort(bvec, l, r, cmpByteElem);
+                checkMatchesQsort(lvec, n, sizeof(long), cmpLong, cmpLong, l, r);
+                checkMatchesQsort(pvec, n, sizeof(LongPair), cmpLongPair, cmpLongPairFull, l, r);
+                checkMatchesQsort(bvec, n, sizeof(ByteElem), cmpByteElem, cmpByteElemFull, l, r);
             }
         }
+
+        zfree(lvec);
+        zfree(pvec);
+        zfree(bvec);
+        for (int p = 0; p < 4; p++) zfree(patterns[p]);
     }
 }
 
@@ -266,69 +317,89 @@ TEST_F(PqsortTest, McIlroyAdversaryTriggersFallbackAndBoundsComparisons) {
     /* Online adversary against full-range pqsort: without the introsort depth
      * limit this requires ~39M comparisons (>100 * n * log2(n)); with the
      * heapsort fallback it stays near ~1M comparisons. */
-    std::vector<int> idx(n);
-    for (size_t i = 0; i < n; i++) idx[i] = static_cast<int>(i);
+    int *idx = (int *)zmalloc(n * sizeof(int));
+    for (size_t i = 0; i < n; i++) idx[i] = (int)i;
 
-    McIlroyAdversary adv(n);
+    McIlroyAdversary adv;
+    adversaryInit(&adv, n);
     g_adversary = &adv;
-    pqsort(idx.data(), idx.size(), sizeof(int), cmpAdversary, 0, n - 1);
-    g_adversary = nullptr;
+    pqsort(idx, n, sizeof(int), cmpAdversary, 0, n - 1);
+    g_adversary = NULL;
 
     EXPECT_LT(adv.comparisons, max_comparisons);
-    adv.finalizeGas();
+    adversaryFinalizeGas(&adv);
     for (size_t i = 1; i < n; i++) {
-        ASSERT_LE(adv.val[idx[i - 1]], adv.val[idx[i]])
+        EXPECT_LE(adv.val[idx[i - 1]], adv.val[idx[i]])
             << "adversary output not sorted at index " << i;
     }
 
     /* Re-sort the realized killer array with plain comparators across all three
      * swaptype layouts and both full and partial ranges, verifying exact parity
-     * with qsort and bounded comparisons. */
-    const std::vector<std::pair<size_t, size_t>> ranges = {
+     * with qsort, payload preservation, and bounded comparisons. */
+    const IndexRange ranges[] = {
         {0, n - 1},
         {0, 19},
         {n / 2 - 25, n / 2 + 25},
         {n - 20, n - 1},
     };
-    std::vector<long> killer_long(n);
-    std::vector<LongPair> killer_pair(n);
-    std::vector<ByteElem> killer_byte(n);
+    const size_t num_ranges = sizeof(ranges) / sizeof(ranges[0]);
+
+    int *copy_int = (int *)zmalloc(n * sizeof(int));
+    long *killer_long = (long *)zmalloc(n * sizeof(long));
+    LongPair *killer_pair = (LongPair *)zmalloc(n * sizeof(LongPair));
+    ByteElem *killer_byte = (ByteElem *)zmalloc(n * sizeof(ByteElem));
     for (size_t i = 0; i < n; i++) {
-        killer_long[i] = static_cast<long>(adv.val[i]);
-        killer_pair[i] = {static_cast<long>(adv.val[i]), static_cast<long>(i)};
-        killer_byte[i] = ByteElem::fromKey(static_cast<uint32_t>(adv.val[i]));
+        killer_long[i] = (long)adv.val[i];
+        killer_pair[i].key = (long)adv.val[i];
+        killer_pair[i].aux = (long)i;
+        killer_byte[i] = byteElemFromKey((uint32_t)adv.val[i], (uint8_t)(i & 0xff));
     }
 
-    for (const auto &rg : ranges) {
+    for (size_t ri = 0; ri < num_ranges; ri++) {
+        size_t l = ranges[ri].l;
+        size_t r = ranges[ri].r;
+
+        checkMatchesQsort(adv.val, n, sizeof(int), cmpInt, cmpInt, l, r);
+
+        /* Verify pqsort alone stays well under the comparison bound. */
+        memcpy(copy_int, adv.val, n * sizeof(int));
         g_cmp_count = 0;
-        checkMatchesQsort(adv.val, rg.first, rg.second, cmpInt);
-        /* checkMatchesQsort runs both pqsort and qsort; verify pqsort alone
-         * stays well under the bound. */
-        std::vector<int> copy_int = adv.val;
-        g_cmp_count = 0;
-        pqsort(copy_int.data(), copy_int.size(), sizeof(int), cmpInt, rg.first, rg.second);
+        pqsort(copy_int, n, sizeof(int), cmpInt, l, r);
         EXPECT_LT(g_cmp_count, max_comparisons);
 
-        checkMatchesQsort(killer_long, rg.first, rg.second, cmpLong);
-        checkMatchesQsort(killer_pair, rg.first, rg.second, cmpLongPair);
-        checkMatchesQsort(killer_byte, rg.first, rg.second, cmpByteElem);
+        checkMatchesQsort(killer_long, n, sizeof(long), cmpLong, cmpLong, l, r);
+        checkMatchesQsort(killer_pair, n, sizeof(LongPair), cmpLongPair, cmpLongPairFull, l, r);
+        checkMatchesQsort(killer_byte, n, sizeof(ByteElem), cmpByteElem, cmpByteElemFull, l, r);
     }
+
+    zfree(copy_int);
+    zfree(killer_long);
+    zfree(killer_pair);
+    zfree(killer_byte);
+    adversaryFree(&adv);
 
     /* Online adversary against a partial-range pqsort as well. */
-    for (size_t i = 0; i < n; i++) idx[i] = static_cast<int>(i);
+    for (size_t i = 0; i < n; i++) idx[i] = (int)i;
     const size_t pl = n / 2 - 25;
     const size_t pr = n / 2 + 25;
-    McIlroyAdversary partial_adv(n);
+    McIlroyAdversary partial_adv;
+    adversaryInit(&partial_adv, n);
     g_adversary = &partial_adv;
-    pqsort(idx.data(), idx.size(), sizeof(int), cmpAdversary, pl, pr);
-    g_adversary = nullptr;
+    pqsort(idx, n, sizeof(int), cmpAdversary, pl, pr);
+    g_adversary = NULL;
 
     EXPECT_LT(partial_adv.comparisons, max_comparisons);
-    partial_adv.finalizeGas();
-    std::vector<int> expected_vals = partial_adv.val;
-    std::sort(expected_vals.begin(), expected_vals.end());
+    adversaryFinalizeGas(&partial_adv);
+
+    int *expected_vals = (int *)zmalloc(n * sizeof(int));
+    memcpy(expected_vals, partial_adv.val, n * sizeof(int));
+    qsort(expected_vals, n, sizeof(int), cmpInt);
     for (size_t i = pl; i <= pr; i++) {
-        ASSERT_EQ(partial_adv.val[idx[i]], expected_vals[i])
+        EXPECT_EQ(partial_adv.val[idx[i]], expected_vals[i])
             << "partial adversary mismatch at index " << i;
     }
+
+    zfree(expected_vals);
+    adversaryFree(&partial_adv);
+    zfree(idx);
 }

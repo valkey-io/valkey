@@ -100,7 +100,7 @@ siftdown(char *a, size_t start, size_t end, size_t es,
     int (*cmp) (const void *, const void *), int swaptype)
 {
 	size_t root = start;
-	while (root * 2 + 1 < end) {
+	while (root < end / 2) {
 		size_t child = root * 2 + 1;
 		size_t swap_idx = root;
 		if (cmp(a + swap_idx * es, a + child * es) < 0)
@@ -234,7 +234,7 @@ void
 pqsort(void *a, size_t n, size_t es,
     int (*cmp) (const void *, const void *), size_t lrange, size_t rrange)
 {
-	if (n <= 1 || lrange > rrange || lrange >= n) return;
+	if (n <= 1 || es == 0 || lrange > rrange || lrange >= n) return;
 	if (rrange >= n) rrange = n - 1;
 
 	size_t depth_limit = 0;

@@ -71,9 +71,9 @@ start_server {
             assert_equal [lrange [lsort $result] 5 9] [r sort tosort ALPHA LIMIT 5 5]
             assert_equal {} [r sort tosort LIMIT 0 0]
             assert_equal {} [r sort tosort LIMIT $num 5]
+            test_defer {r del out:{tosort}}
             assert_equal 5 [r sort tosort LIMIT 5 5 STORE out:{tosort}]
             assert_equal [lrange [lsort -integer $result] 5 9] [r lrange out:{tosort} 0 -1]
-            r del out:{tosort}
         }
 
         test "$title: SORT BY hash field" {

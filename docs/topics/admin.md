@@ -47,26 +47,4 @@ description: Advice for configuring and managing Valkey in production
 
 ## Upgrading or restarting a Valkey instance with minimal downtime
 
-Valkey is designed to run for a long time without restarts. You can change many configuration options with the `CONFIG SET` command, and switch between AOF and RDB snapshot persistence, without restarting Valkey. Run `CONFIG GET *` to see the current settings.
-
-You still need to restart to upgrade Valkey to a newer version, or to change a parameter that the `CONFIG` command doesn't support.
-
-Follow these steps to keep downtime to a minimum. Writes pause briefly during the switch.
-
-* Set up your new Valkey instance as a replica of your current Valkey instance, for example with `REPLICAOF <primary-host> <primary-port>`. You need a second server, or a server with enough RAM to run two Valkey instances at the same time.
-
-* If you use a single server, give the new instance its own `port`, `dir`, `pidfile` and `logfile`. If two instances use the same `dir`, one can delete or overwrite the other's RDB and AOF files.
-
-* Wait for the initial synchronization to complete: on the replica, `INFO replication` shows `master_link_status:up`. Use `valkey-cli` to check that the replica replies to your commands.
-
-* On the current primary, run `FAILOVER`. If the primary has more than one replica, choose the new instance with `FAILOVER TO <ip> <port>`, using the IP address and port shown for it in the primary's `INFO replication` output. Valkey pauses writes, waits for the replica to catch up, and then swaps the roles, so acknowledged writes are not lost. Add `TIMEOUT <milliseconds>` so that, if the replica doesn't catch up in time, the primary cancels the failover and resumes writes; without it, the primary waits indefinitely. You can follow the progress in the `master_failover_state` field of `INFO replication`. See [`FAILOVER`](../commands/failover.md).
-
-* `FAILOVER` replies `OK` before the roles swap, and the failover can still time out or be aborted. Before you continue, check `INFO replication` on the old primary: the failover is complete when it reports `role:slave` and `master_failover_state:no-failover`. The new instance reporting `role:master` isn't enough, because the old primary can abort after the new instance has promoted itself. If the old primary reports `role:master` and `master_failover_state:no-failover`, the failover was aborted. Don't move clients, and if the new instance also reports `role:master`, choose one primary first. See [Failover abort](../commands/failover.md#failover-abort).
-
-* If the old primary had other replicas, point each of them at the new primary with `REPLICAOF <new-primary-host> <new-primary-port>`. Otherwise they keep following the old instance and stop receiving updates when you shut it down. `REPLICAOF` doesn't change the config file, so also update `replicaof` there, or run `CONFIG REWRITE`, or a restart reverts the change. Before you shut down the old instance, wait until each of them reports `master_link_status:up`.
-
-* Configure all your clients to use the new primary. Until they do, the old instance, which is now a replica, rejects their writes with a `READONLY` error. Then shut down the old instance.
-
-Don't make the replica writable (`replica-read-only no`) as an intermediate step. Writes could then reach both instances and make them inconsistent. See [Replication](replication.md).
-
-With [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade is to upgrade the replicas one at a time, then use a manual failover to promote an upgraded replica to primary, and finally upgrade the old primary, which is now a replica.
+See [Upgrading Valkey](upgrade.md).

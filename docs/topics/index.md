@@ -54,6 +54,7 @@ It's released under the
 
 ### Core Management
 * [Installation](installation.md): How to install and configure Valkey. This targets people without prior experience with Valkey.
+* [Upgrading Valkey](upgrade.md): Step-by-step instructions for upgrading an existing Valkey instance with minimal downtime.
 * [Release Downloads](https://valkey.io/download/releases/): Lists links to download all current and previous releases.
 * [valkey-cli](cli.md): The Valkey command line interface, used for administration, troubleshooting and experimenting with Valkey.
 * [Valkey Admin](https://valkey-admin.valkey.io/): An intuitive visual interface to monitor, manage, and interact with your Valkey deployments.

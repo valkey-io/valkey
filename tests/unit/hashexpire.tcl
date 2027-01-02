@@ -5967,3 +5967,63 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
         }
     }
 }
+
+start_server {tags {"hashexpire defrag external:skip"} overrides {save ""}} {
+    # Defrag regardless of fragmentation, in short bursts.
+    r config set active-defrag-threshold-lower 0
+    r config set active-defrag-ignore-bytes 1
+    r config set active-defrag-cycle-min 10
+    r config set active-defrag-cycle-max 10
+    r config set active-defrag-cycle-us 50
+
+    # Active defrag can't be enabled if the server was built without it.
+    catch {r config set activedefrag yes}
+    if {[r config get activedefrag] eq "activedefrag yes"} {
+        # Wait until defrag has taken more than the given number of steps. It
+        # counts a key hit or miss for every step it takes on a big key. Allow
+        # minutes for this: at 10% CPU, a server stall during a defrag cycle can
+        # add up to about 9 times its length to the pauses that follow.
+        proc wait_for_defrag_steps {steps} {
+            set start [expr {[s active_defrag_key_hits] + [s active_defrag_key_misses]}]
+            wait_for_condition 150000 1 {
+                [s active_defrag_key_hits] + [s active_defrag_key_misses] > $start + $steps
+            } else {
+                fail "active defrag made no progress"
+            }
+        }
+
+        test {Active defrag of a big hash that loses its field TTLs} {
+            set n 5000
+            r eval {
+                for i = 0, ARGV[1] - 1 do
+                    server.call('hset', KEYS[1], 'f' .. i, 'v')
+                end
+            } 1 h $n
+
+            # With the TTLs set, defrag finishes the hashtable (at most about n/5
+            # steps) and then scans the volatile set (about n steps, as expiries
+            # 10 seconds apart give every field its own bucket). Removing the TTLs
+            # after n/4 steps usually hits the volatile set, but a late poll can
+            # miss it, so do it a few times.
+            for {set round 0} {$round < 5} {incr round} {
+                r eval {
+                    for i = 0, ARGV[1] - 1 do
+                        server.call('hpexpire', KEYS[1], 100000000 + i * 10000, 'fields', 1, 'f' .. i)
+                    end
+                } 1 h $n
+                wait_for_defrag_steps [expr {$n / 4}]
+
+                # Removing every field TTL frees the volatile set. The next step
+                # must cope with that.
+                r eval {
+                    for i = 0, ARGV[1] - 1 do
+                        server.call('hpersist', KEYS[1], 'fields', 1, 'f' .. i)
+                    end
+                } 1 h $n
+                wait_for_defrag_steps 1
+            }
+            assert_equal $n [r hlen h]
+            assert_equal {-1} [r hpexpiretime h fields 1 f0]
+        }
+    }
+}

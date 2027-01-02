@@ -1699,6 +1699,17 @@ int quicklistBookmarkDelete(quicklist *ql, const char *name) {
     return 1;
 }
 
+/* A relocated node is a new allocation. Point bookmarks that stored the
+ * old pointer at the new node. */
+void quicklistBookmarksReplaceNode(quicklist *ql, quicklistNode *old_node, quicklistNode *new_node) {
+    unsigned i;
+    for (i = 0; i < ql->bookmark_count; i++) {
+        if (ql->bookmarks[i].node == old_node) {
+            ql->bookmarks[i].node = new_node;
+        }
+    }
+}
+
 quicklistBookmark *_quicklistBookmarkFindByName(quicklist *ql, const char *name) {
     unsigned i;
     for (i = 0; i < ql->bookmark_count; i++) {

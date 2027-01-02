@@ -150,6 +150,7 @@ typedef long long ustime_t;
 #define VALKEYMODULE_CONFIG_MEMORY (1ULL << 7)   /* Indicates if this value can be set as a memory value */
 #define VALKEYMODULE_CONFIG_BITFLAGS (1ULL << 8) /* Indicates if this value can be set as a multiple enum values */
 #define VALKEYMODULE_CONFIG_UNSIGNED (1ULL << 9)
+#define VALKEYMODULE_CONFIG_AUTH (1ULL << 10) /* Holds a credential. CONFIG REWRITE follows persist-auth-configs. */
 
 /* StreamID type. */
 typedef struct ValkeyModuleStreamID {

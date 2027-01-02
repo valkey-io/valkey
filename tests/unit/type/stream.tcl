@@ -672,6 +672,41 @@ start_server {
         assert_equal 2-0 [lindex $pend 1]
     }
 
+    # The PEL handling walks whichever is smaller, the requested IDs or a group's
+    # PEL, so cover both directions together with duplicate and unsorted IDs.
+    foreach {desc ids} {
+        "fewer IDs than pending entries" {3-0 1-0 3-0}
+        "more IDs than pending entries" {9-0 3-0 8-0 1-0 7-0 3-0 6-0}
+    } {
+        test "XDELEX ACKED and DELREF with $desc in some groups" {
+            r DEL mystream
+            foreach i {1 2 3 4} {r XADD mystream $i-0 f v}
+            r XGROUP CREATE mystream all 0
+            r XGROUP CREATE mystream one 0
+            r XGROUP CREATE mystream empty $
+            r XREADGROUP GROUP all c STREAMS mystream >
+            r XREADGROUP GROUP one c COUNT 1 STREAMS mystream >
+            r XACK mystream one 1-0
+
+            # 1-0 is pending in "all"; 3-0 is also not yet delivered to "one".
+            set expected {}
+            foreach id $ids {lappend expected [expr {$id in {1-0 3-0} ? 2 : -1}]}
+            assert_equal $expected [r XDELEX mystream ACKED IDS [llength $ids] {*}$ids]
+            assert_equal 4 [r XLEN mystream]
+
+            # Only the first occurrence of an ID can delete the entry.
+            set expected {}
+            set seen {}
+            foreach id $ids {
+                lappend expected [expr {($id in {1-0 3-0} && $id ni $seen) ? 1 : -1}]
+                lappend seen $id
+            }
+            assert_equal $expected [r XDELEX mystream DELREF IDS [llength $ids] {*}$ids]
+            assert_equal {2 2-0 4-0} [lrange [r XPENDING mystream all] 0 2]
+            assert_equal 2 [r XLEN mystream]
+        }
+    }
+
     test {XACKDEL uses KEEPREF by default} {
         r DEL testxadstream
         r XADD testxadstream 1 msg hello

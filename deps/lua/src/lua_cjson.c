@@ -446,11 +446,20 @@ static void json_create_config(lua_State *l)
 
 /* ===== ENCODING ===== */
 
+static void json_release_encode_buf(json_config_t *cfg, strbuf_t *encode_buf)
+{
+    if (cfg->encode_keep_buffer && !strbuf_allocated(&cfg->encode_buf)) {
+        cfg->encode_buf = *encode_buf;
+    } else {
+        strbuf_free(encode_buf);
+    }
+}
+
 static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *json, int lindex,
                                   const char *reason)
 {
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
+    (void)cfg;
+    (void)json;
     luaL_error(l, "Cannot serialise %s: %s",
                   lua_typename(l, lua_type(l, lindex)), reason);
 }
@@ -547,9 +556,7 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
     if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 3))
         return;
 
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
-
+    (void)json;
     luaL_error(l, "Cannot serialise, excessive nesting (%d)",
                current_depth);
 }
@@ -698,33 +705,63 @@ static void json_append_data(lua_State *l, json_config_t *cfg,
     }
 }
 
+typedef struct {
+    json_config_t *cfg;
+    strbuf_t *encode_buf;
+} json_encode_ctx_t;
+
+static int json_encode_body(lua_State *l)
+{
+    json_encode_ctx_t *ctx = (json_encode_ctx_t *)lua_touserdata(l, 1);
+    char *json;
+    size_t len;
+
+    /* Stack: [1] lightuserdata(ctx), [2] value to encode */
+    json_append_data(l, ctx->cfg, 0, ctx->encode_buf);
+    json = strbuf_string(ctx->encode_buf, &len);
+    lua_pushlstring(l, json, len);
+    return 1;
+}
+
 static int json_encode(lua_State *l)
 {
     json_config_t *cfg = json_fetch_config(l);
     strbuf_t local_encode_buf;
-    strbuf_t *encode_buf;
-    char *json;
-    size_t len;
+    json_encode_ctx_t ctx;
+    int err;
 
     luaL_argcheck(l, lua_gettop(l) == 1, 1, "expected 1 argument");
 
-    if (!cfg->encode_keep_buffer) {
-        /* Use private buffer */
-        encode_buf = &local_encode_buf;
-        strbuf_init(encode_buf, 0);
+    /* Prepare the protected call frame before detaching or allocating
+     * local_encode_buf so a stack-growth failure cannot leak a buffer. */
+    luaL_checkstack(l, 3, "cannot grow Lua stack");
+    lua_pushvalue(l, lua_upvalueindex(2));
+    lua_pushlightuserdata(l, &ctx);
+    lua_pushvalue(l, 1);
+
+    /* Move any shared buffer into local_encode_buf for the duration of
+     * encoding and lua_pushlstring() so a __gc finalizer calling
+     * cjson.encode_keep_buffer() or re-entrant cjson.encode() cannot free
+     * or mutate the buffer while it is still in use. */
+    if (cfg->encode_keep_buffer && strbuf_allocated(&cfg->encode_buf)) {
+        local_encode_buf = cfg->encode_buf;
+        cfg->encode_buf.buf = NULL;
+        cfg->encode_buf.size = 0;
+        cfg->encode_buf.length = 0;
+        strbuf_reset(&local_encode_buf);
     } else {
-        /* Reuse existing buffer */
-        encode_buf = &cfg->encode_buf;
-        strbuf_reset(encode_buf);
+        strbuf_init(&local_encode_buf, 0);
     }
 
-    json_append_data(l, cfg, 0, encode_buf);
-    json = strbuf_string(encode_buf, &len);
+    ctx.cfg = cfg;
+    ctx.encode_buf = &local_encode_buf;
 
-    lua_pushlstring(l, json, len);
+    err = lua_pcall(l, 2, 1, 0);
 
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(encode_buf);
+    json_release_encode_buf(cfg, &local_encode_buf);
+
+    if (err != 0)
+        return lua_error(l);
 
     return 1;
 }
@@ -1342,7 +1379,6 @@ static int json_protect_conversion(lua_State *l)
 static int lua_cjson_new(lua_State *l)
 {
     luaL_Reg reg[] = {
-        { "encode", json_encode },
         { "decode", json_decode },
         { "encode_sparse_array", json_cfg_encode_sparse_array },
         { "encode_max_depth", json_cfg_encode_max_depth },
@@ -1363,6 +1399,15 @@ static int lua_cjson_new(lua_State *l)
 
     /* Register functions with config data as upvalue */
     json_create_config(l);
+
+    /* Register encode with (cfg, json_encode_body) as upvalues so json_encode()
+     * runs under lua_pcall with zero per-call closure allocation and always
+     * reclaims or frees its buffer on any Lua error/longjmp. */
+    lua_pushvalue(l, -1);
+    lua_pushcfunction(l, json_encode_body);
+    lua_pushcclosure(l, json_encode, 2);
+    lua_setfield(l, -3, "encode");
+
     luaL_setfuncs(l, reg, 1);
 
     /* Set cjson.null */

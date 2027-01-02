@@ -2287,4 +2287,59 @@ start_server {overrides {save ""}} {
     }
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes save "" appendonly yes}} {
+    test "Script writing AOF-only before replicated write during forkless bgsave" {
+        populate 200
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 20000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "bgsave didn't start"
+        }
+        assert_equal [s rdb_current_bgsave_type] forkless
+
+        # The AOF-only write is queued for propagation before the first
+        # replicated write of the script.
+        r eval {
+            redis.set_repl(redis.REPL_AOF)
+            redis.call('set', 'aof-only', '1')
+            redis.set_repl(redis.REPL_ALL)
+            redis.call('set', 'replicated', '1')
+        } 0
+        assert_equal [r ping] "PONG"
+        assert_equal [s rdb_bgsave_in_progress] 1
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+    }
+
+    test "EXEC condition expiring a key during forkless bgsave" {
+        populate 200
+        r debug set-active-expire 0
+        r set expired-key v px 1
+        after 10
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 20000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "bgsave didn't start"
+        }
+        assert_equal [s rdb_current_bgsave_type] forkless
+
+        # Evaluating the condition lazily expires the key, which queues an
+        # UNLINK before the transaction's first write.
+        r multi
+        r set x 1
+        assert_equal {OK} [r exec ifne expired-key v]
+        assert_equal [r ping] "PONG"
+        assert_equal [s rdb_bgsave_in_progress] 1
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        r debug set-active-expire 1
+    } {OK} {needs:debug}
+}
+
 } ;# tags

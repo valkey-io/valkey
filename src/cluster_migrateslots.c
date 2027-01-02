@@ -592,6 +592,11 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
 
 /* Load a single slot import from the RDB into dbarray. */
 int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
+    if (!server.cluster_enabled) {
+        serverLog(LL_WARNING, "Cannot load RDB slot import metadata when cluster mode is disabled");
+        return C_ERR;
+    }
+
     robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
@@ -610,6 +615,16 @@ int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
             serverLog(LL_WARNING, "Invalid slot import range in RDB: start=%llu end=%llu",
                       (unsigned long long)start_slot, (unsigned long long)end_slot);
             goto err;
+        }
+
+        for (int dbid = 0; dbid < server.dbnum; dbid++) {
+            if (dbarray[dbid] == NULL) continue;
+            for (int slot = (int)start_slot; slot <= (int)end_slot; slot++) {
+                if (kvstoreHashtableSize(dbarray[dbid]->keys, slot) != 0 || kvstoreHashtableSize(dbarray[dbid]->expires, slot) != 0 || kvstoreHashtableSize(dbarray[dbid]->keys_with_volatile_items, slot) != 0) {
+                    serverLog(LL_WARNING, "Invalid slot import in RDB: slot %d already has keys", slot);
+                    goto err;
+                }
+            }
         }
 
         slotRange *slot_range = zmalloc(sizeof(slotRange));

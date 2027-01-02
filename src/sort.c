@@ -511,10 +511,10 @@ void sortCommandGeneric(client *c, int readonly) {
         server.sort_alpha = alpha;
         server.sort_bypattern = sortby ? 1 : 0;
         server.sort_store = storekey ? 1 : 0;
-        /* If the source keys are empty, we will have a vector length of zero,
-         * so no need to sort. */
-        if (vectorlen != 0) {
-            if (sortby && (start != 0 || end != vectorlen - 1))
+        /* If the source keys are empty, score conversion failed, or the
+         * requested LIMIT range is empty, skip sorting. */
+        if (vectorlen != 0 && !int_conversion_error && start <= end) {
+            if (start != 0 || end != vectorlen - 1)
                 pqsort(vector, vectorlen, sizeof(serverSortObject), sortCompare, start, end);
             else
                 qsort(vector, vectorlen, sizeof(serverSortObject), sortCompare);

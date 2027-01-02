@@ -96,12 +96,45 @@ med3(char *a, char *b, char *c,
 }
 
 static void
+siftdown(char *a, size_t start, size_t end, size_t es,
+    int (*cmp) (const void *, const void *), int swaptype)
+{
+	size_t root = start;
+	while (root * 2 + 1 < end) {
+		size_t child = root * 2 + 1;
+		size_t swap_idx = root;
+		if (cmp(a + swap_idx * es, a + child * es) < 0)
+			swap_idx = child;
+		if (child + 1 < end && cmp(a + swap_idx * es, a + (child + 1) * es) < 0)
+			swap_idx = child + 1;
+		if (swap_idx == root)
+			return;
+		swap(a + root * es, a + swap_idx * es);
+		root = swap_idx;
+	}
+}
+
+static void
+heapsort_range(char *a, size_t n, size_t es,
+    int (*cmp) (const void *, const void *), int swaptype)
+{
+	if (n <= 1) return;
+	for (size_t i = n / 2; i > 0; i--)
+		siftdown(a, i - 1, n, es, cmp, swaptype);
+	for (size_t end = n - 1; end > 0; end--) {
+		swap(a, a + end * es);
+		siftdown(a, 0, end, es, cmp, swaptype);
+	}
+}
+
+static void
 _pqsort(void *a, size_t n, size_t es,
-    int (*cmp) (const void *, const void *), void *lrange, void *rrange)
+    int (*cmp) (const void *, const void *), void *lrange, void *rrange,
+    size_t depth_limit)
 {
 	char *pa, *pb, *pc, *pd, *pl, *pm, *pn;
-	size_t d, r;
-	int swaptype, cmp_result;
+	size_t d, r, rl, rr;
+	int swaptype, cmp_result, need_left, need_right;
 
 loop:	SWAPINIT(a, es);
 	if (n < 7) {
@@ -111,6 +144,11 @@ loop:	SWAPINIT(a, es);
 				swap(pl, pl - es);
 		return;
 	}
+	if (depth_limit == 0) {
+		heapsort_range((char *) a, n, es, cmp, swaptype);
+		return;
+	}
+	depth_limit--;
 	pm = (char *) a + (n / 2) * es;
 	if (n > 7) {
 		pl = (char *) a;
@@ -154,32 +192,54 @@ loop:	SWAPINIT(a, es);
 	vecswap(a, pb - r, r);
 	r = min((size_t)(pd - pc), pn - pd - es);
 	vecswap(pb, pn - r, r);
-	if ((r = pb - pa) > es) {
-                void *_l = a, *_r = ((unsigned char*)a)+r-1;
-                if (!((lrange < _l && rrange < _l) ||
-                    (lrange > _r && rrange > _r)))
-		    _pqsort(a, r / es, es, cmp, lrange, rrange);
-        }
-	if ((r = pd - pc) > es) {
-                void *_l, *_r;
 
-		/* Iterate rather than recurse to save stack space */
-		a = pn - r;
-		n = r / es;
-
-                _l = a;
-                _r = ((unsigned char*)a)+r-1;
-                if (!((lrange < _l && rrange < _l) ||
-                    (lrange > _r && rrange > _r)))
-		    goto loop;
+	rl = pb - pa;
+	rr = pd - pc;
+	need_left = 0;
+	need_right = 0;
+	if (rl > es) {
+		void *_l = a, *_r = ((unsigned char *)a) + rl - 1;
+		need_left = !((lrange < _l && rrange < _l) ||
+		              (lrange > _r && rrange > _r));
 	}
-/*		qsort(pn - r, r / es, es, cmp);*/
+	if (rr > es) {
+		void *_l = pn - rr, *_r = ((unsigned char *)pn) - 1;
+		need_right = !((lrange < _l && rrange < _l) ||
+		               (lrange > _r && rrange > _r));
+	}
+
+	if (need_left && need_right) {
+		/* Recurse on the smaller partition to guarantee O(log n) stack depth. */
+		if (rl <= rr) {
+			_pqsort(a, rl / es, es, cmp, lrange, rrange, depth_limit);
+			a = pn - rr;
+			n = rr / es;
+			goto loop;
+		} else {
+			_pqsort(pn - rr, rr / es, es, cmp, lrange, rrange, depth_limit);
+			n = rl / es;
+			goto loop;
+		}
+	} else if (need_left) {
+		n = rl / es;
+		goto loop;
+	} else if (need_right) {
+		a = pn - rr;
+		n = rr / es;
+		goto loop;
+	}
 }
 
 void
 pqsort(void *a, size_t n, size_t es,
     int (*cmp) (const void *, const void *), size_t lrange, size_t rrange)
 {
-    _pqsort(a,n,es,cmp,((unsigned char*)a)+(lrange*es),
-                       ((unsigned char*)a)+((rrange+1)*es)-1);
+	if (n <= 1 || lrange > rrange || lrange >= n) return;
+	if (rrange >= n) rrange = n - 1;
+
+	size_t depth_limit = 0;
+	for (size_t m = n; m > 1; m >>= 1) depth_limit += 2;
+
+	_pqsort(a, n, es, cmp, ((unsigned char *)a) + (lrange * es),
+	        ((unsigned char *)a) + ((rrange + 1) * es) - 1, depth_limit);
 }

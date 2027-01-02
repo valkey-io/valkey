@@ -708,18 +708,19 @@ static int ACLSetUserRoles(user *u, const char *spec, size_t speclen) {
 }
 
 /* Return 1 if the channel permissions granted by new_selectors are a superset
- * of those granted by old_selectors across all selectors, or 0 otherwise.
- * Matches patterns explicitly with sdscmp() (selector->channels lists have no
- * custom match callback). */
+ * of those granted by old_selectors across all selectors, or 0 otherwise. */
 static int ACLSelectorsChannelsAreSuperset(list *new_selectors, list *old_selectors) {
     listIter li;
     listNode *ln;
+    size_t new_count = 0;
+    size_t old_count = 0;
 
     /* If any selector in new_selectors grants all channels, it is a superset. */
     listRewind(new_selectors, &li);
     while ((ln = listNext(&li))) {
         aclSelector *s = listNodeValue(ln);
         if (s->flags & SELECTOR_FLAG_ALLCHANNELS) return 1;
+        new_count += listLength(s->channels);
     }
 
     /* Otherwise no new selector grants all channels: check every old selector. */
@@ -727,32 +728,68 @@ static int ACLSelectorsChannelsAreSuperset(list *new_selectors, list *old_select
     while ((ln = listNext(&li))) {
         aclSelector *old_s = listNodeValue(ln);
         if (old_s->flags & SELECTOR_FLAG_ALLCHANNELS) return 0;
+        old_count += listLength(old_s->channels);
+    }
 
+    if (old_count == 0) return 1;
+    if (new_count == 0) return 0;
+
+    /* For small pattern lists avoid heap allocation by using listSearchKey()
+     * (selector->channels carries ACLListMatchSds). For larger lists, index
+     * new patterns in a radix tree so the check stays linear instead of O(P^2). */
+    if (old_count <= 16 && new_count <= 16) {
+        listRewind(old_selectors, &li);
+        while ((ln = listNext(&li))) {
+            aclSelector *old_s = listNodeValue(ln);
+            listIter cli;
+            listNode *cln;
+            listRewind(old_s->channels, &cli);
+            while ((cln = listNext(&cli))) {
+                sds old_pat = listNodeValue(cln);
+                int found = 0;
+                listIter nli;
+                listNode *nln;
+                listRewind(new_selectors, &nli);
+                while (!found && (nln = listNext(&nli))) {
+                    aclSelector *new_s = listNodeValue(nln);
+                    if (listSearchKey(new_s->channels, old_pat)) found = 1;
+                }
+                if (!found) return 0;
+            }
+        }
+        return 1;
+    }
+
+    rax *new_patterns = raxNew();
+    listRewind(new_selectors, &li);
+    while ((ln = listNext(&li))) {
+        aclSelector *new_s = listNodeValue(ln);
+        listIter cli;
+        listNode *cln;
+        listRewind(new_s->channels, &cli);
+        while ((cln = listNext(&cli))) {
+            sds pat = listNodeValue(cln);
+            raxInsert(new_patterns, (unsigned char *)pat, sdslen(pat), NULL, NULL);
+        }
+    }
+
+    int superset = 1;
+    listRewind(old_selectors, &li);
+    while (superset && (ln = listNext(&li))) {
+        aclSelector *old_s = listNodeValue(ln);
         listIter cli;
         listNode *cln;
         listRewind(old_s->channels, &cli);
         while ((cln = listNext(&cli))) {
             sds old_pat = listNodeValue(cln);
-            int found = 0;
-            listIter nli;
-            listNode *nln;
-            listRewind(new_selectors, &nli);
-            while (!found && (nln = listNext(&nli))) {
-                aclSelector *new_s = listNodeValue(nln);
-                listIter ncli;
-                listNode *ncln;
-                listRewind(new_s->channels, &ncli);
-                while ((ncln = listNext(&ncli))) {
-                    if (sdscmp(old_pat, listNodeValue(ncln)) == 0) {
-                        found = 1;
-                        break;
-                    }
-                }
+            if (!raxFind(new_patterns, (unsigned char *)old_pat, sdslen(old_pat), NULL)) {
+                superset = 0;
+                break;
             }
-            if (!found) return 0;
         }
     }
-    return 1;
+    raxFree(new_patterns);
+    return superset;
 }
 
 /* High-level function to set multiple ACL rules on a role atomically.

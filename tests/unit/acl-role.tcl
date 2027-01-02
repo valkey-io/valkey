@@ -420,6 +420,139 @@ start_server {tags {"acl external:skip"}} {
         assert_match {*I/O error*} $err
     }
 
+    test {SETROLE restricting allchannels to specific pattern kills pubsub clients} {
+        r ACL SETROLE allchrole +subscribe &* ~*
+        r ACL SETUSER allchuser on >p role=allchrole
+        test_defer {r ACL DELROLE allchrole}
+        test_defer {r ACL DELUSER allchuser}
+
+        set rd [valkey_deferring_client]
+        test_defer [list catch [list $rd close]]
+        $rd AUTH allchuser p
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE any:chan
+        assert_equal {subscribe any:chan 1} [$rd read]
+
+        r ACL SETROLE allchrole resetchannels +subscribe &other:* ~*
+
+        catch {$rd read} err
+        assert_match {*I/O error*} $err
+    }
+
+    test {SETROLE narrowing multi-selector role channels kills pubsub clients} {
+        r ACL SETROLE mschanrole +subscribe &ch1 (+subscribe &ch3)
+        r ACL SETUSER mschanuser on >p role=mschanrole
+        test_defer {r ACL DELROLE mschanrole}
+        test_defer {r ACL DELUSER mschanuser}
+
+        set rd [valkey_deferring_client]
+        test_defer [list catch [list $rd close]]
+        $rd AUTH mschanuser p
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE ch3
+        assert_equal {subscribe ch3 1} [$rd read]
+
+        r ACL SETROLE mschanrole clearselectors +subscribe &ch1
+
+        catch {$rd read} err
+        assert_match {*I/O error*} $err
+    }
+
+    test {SETROLE command-only and additive channel edits keep pubsub clients connected} {
+        r ACL SETROLE keepchrole +subscribe +ping &ch1
+        r ACL SETUSER keepchuser on >p role=keepchrole
+        test_defer {r ACL DELROLE keepchrole}
+        test_defer {r ACL DELUSER keepchuser}
+
+        set rd [valkey_deferring_client]
+        test_defer [list catch [list $rd close]]
+        $rd AUTH keepchuser p
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE ch1
+        assert_equal {subscribe ch1 1} [$rd read]
+
+        # Command-only update leaves channels unchanged (superset fast path).
+        r ACL SETROLE keepchrole +get
+        $rd PING
+        assert_equal {pong {}} [$rd read]
+
+        # Additive channel update is a superset.
+        r ACL SETROLE keepchrole &ch2
+        $rd PING
+        assert_equal {pong {}} [$rd read]
+
+        # Upgrading to allchannels is a superset.
+        r ACL SETROLE keepchrole &*
+        $rd PING
+        assert_equal {pong {}} [$rd read]
+    }
+
+    test {SETROLE narrowing kills all connections of a member while preserving members with own allchannels} {
+        r ACL SETROLE multicconnrole +subscribe +ping &shared:*
+        r ACL SETUSER mcu1 on >p role=multicconnrole
+        r ACL SETUSER mcu2 on >p role=multicconnrole &*
+        test_defer {r ACL DELROLE multicconnrole}
+        test_defer {r ACL DELUSER mcu1 mcu2}
+
+        set rd1a [valkey_deferring_client]
+        set rd1b [valkey_deferring_client]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd1a close]]
+        test_defer [list catch [list $rd1b close]]
+        test_defer [list catch [list $rd2 close]]
+
+        foreach rd [list $rd1a $rd1b] {
+            $rd AUTH mcu1 p
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE shared:topic
+            assert_equal {subscribe shared:topic 1} [$rd read]
+        }
+        $rd2 AUTH mcu2 p
+        assert_equal OK [$rd2 read]
+        $rd2 SUBSCRIBE shared:topic
+        assert_equal {subscribe shared:topic 1} [$rd2 read]
+
+        r ACL SETROLE multicconnrole resetchannels +subscribe +ping &other:*
+
+        # Both connections of mcu1 are killed (exercises cached member channel list).
+        catch {$rd1a read} err1a
+        assert_match {*I/O error*} $err1a
+        catch {$rd1b read} err1b
+        assert_match {*I/O error*} $err1b
+
+        # mcu2 holds its own &* so its subscriber stays connected (exercises cached NULL).
+        $rd2 PING
+        assert_equal {pong {}} [$rd2 read]
+    }
+
+    test {SETROLE with many channel patterns preserves subscribers on superset and disconnects on removal} {
+        set pats {}
+        for {set i 0} {$i < 20} {incr i} {
+            lappend pats "&many:$i"
+        }
+        r ACL SETROLE manychrole +subscribe +ping {*}$pats
+        r ACL SETUSER manychuser on >p role=manychrole
+        test_defer {r ACL DELROLE manychrole}
+        test_defer {r ACL DELUSER manychuser}
+
+        set rd [valkey_deferring_client]
+        test_defer [list catch [list $rd close]]
+        $rd AUTH manychuser p
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE many:0
+        assert_equal {subscribe many:0 1} [$rd read]
+
+        # Command-only edit preserves all 20 patterns (exercises rax superset path).
+        r ACL SETROLE manychrole +get
+        $rd PING
+        assert_equal {pong {}} [$rd read]
+
+        # Dropping many:0 narrows the set and disconnects the subscriber.
+        r ACL SETROLE manychrole resetchannels +subscribe +ping {*}[lrange $pats 1 end]
+        catch {$rd read} err
+        assert_match {*I/O error*} $err
+    }
+
     test {SETUSER removing role kills pubsub clients using role channels} {
         r ACL SETROLE subrole +subscribe &events:* ~*
         r ACL SETUSER subuser on >subpass role=subrole

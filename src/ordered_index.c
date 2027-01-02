@@ -544,27 +544,42 @@ void orderedIndexSeekToScoreRange(OrderedIndexIterator *iter, double min, double
         }
     }
     unsigned long len = fbtreeLength(fbt);
-    long base = fbtreeSeekToScore((const char *)&sortable, fbt_iter);
-    long target = offset + base;
+    unsigned long base = (unsigned long)fbtreeSeekToScore((const char *)&sortable, fbt_iter);
 
-    if (target < 0 || (unsigned long)target >= len) {
-        fbtreeResetIterator(fbt_iter);
-        return;
-    }
-
-    /* Validate the element at target is within [min, max]. */
-    const_sds item = fbtreeGetAtRank(fbt, (unsigned long)target);
-    if (item) {
-        double score = unpackScore(item);
-        if (score > max || (max_ex && score == max) ||
-            score < min || (min_ex && score == min)) {
+    const_sds item;
+    if (offset >= 0) {
+        unsigned long off = (unsigned long)offset;
+        if (off >= len - base) {
             fbtreeResetIterator(fbt_iter);
             return;
         }
+        if (off != 0) {
+            fbtreeSeekToRank(fbt_iter, base + off);
+        }
+        item = fbtreePeekNext(fbt_iter);
+    } else {
+        unsigned long back = (unsigned long)(-(offset + 1));
+        if (back >= base) {
+            fbtreeResetIterator(fbt_iter);
+            return;
+        }
+        if (back != 0) {
+            fbtreeSeekToRank(fbt_iter, base - back);
+        }
+        item = fbtreePeekPrev(fbt_iter);
     }
 
-    /* Position cursor: next() returns target for forward, prev() for reverse. */
-    fbtreeSeekToRank(fbt_iter, (unsigned long)target + (offset < 0 ? 1 : 0));
+    /* Validate the element at target is within [min, max]. */
+    if (!item) {
+        fbtreeResetIterator(fbt_iter);
+        return;
+    }
+    double score = unpackScore(item);
+    if (score > max || (max_ex && score == max) ||
+        score < min || (min_ex && score == min)) {
+        fbtreeResetIterator(fbt_iter);
+        return;
+    }
 }
 
 /* Position the iterator to begin a lex-range scan. 'offset' follows the same

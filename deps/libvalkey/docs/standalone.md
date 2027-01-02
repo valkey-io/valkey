@@ -17,10 +17,12 @@ This document describes using `libvalkey` in standalone (non-cluster) mode, incl
   - [Reader configuration](#reader-configuration)
     - [Input buffer size](#maximum-input-buffer-size)
     - [Maximum array elements](#maximum-array-elements)
+    - [Maximum reply nesting depth](#maximum-reply-nesting-depth)
     - [RESP3 Push Replies](#resp3-push-replies)
     - [Allocator injection](#allocator-injection)
 - [Asynchronous API](#asynchronous-api)
   - [Connecting](#connecting-1)
+    - [Attaching an adapter via connection options](#attaching-an-adapter-via-connection-options)
   - [Executing commands](#executing-commands-1)
   - [Disconnecting/cleanup](#disconnecting-cleanup-1)
 - [TLS support](#tls-support)
@@ -44,6 +46,15 @@ valkeyContext *valkeyConnectWithOptions(valkeyOptions *opt);
 When connecting to a server, libvalkey will return `NULL` in the event that we can't allocate the context, and set the `err` member if we can connect but there are issues. So when connecting it's simple to handle error states.
 
 When a hostname resolves to multiple addresses, libvalkey will try each address in order until one succeeds or all have failed. Note that the `connect_timeout` applies per address, so the total connection time may be up to N × timeout when multiple addresses are unreachable.
+
+#### DNS resolution with c-ares
+
+When built with c-ares support (`USE_CARES=1` / `-DENABLE_CARES=1`), DNS resolution uses c-ares instead of `getaddrinfo()`. This provides timeout-bounded DNS resolution using `connect_timeout` (defaulting to 5 seconds if unset), preventing indefinite hangs when DNS servers are slow or unreachable.
+The DNS lookup gets its own `connect_timeout`, in addition to the TCP connect.
+IP addresses, including scoped IPv6 addresses like `fe80::1%eth0`, are used directly without a DNS lookup.
+c-ares reads `/etc/hosts` and the system DNS configuration itself, so other name services (for example `mdns` or `ldap` in `/etc/nsswitch.conf`) are not used.
+
+c-ares support is available on Linux, macOS, and FreeBSD (not Windows).
 
 ```c
 valkeyContext *ctx = valkeyConnect("localhost", 6379);
@@ -76,9 +87,9 @@ There are also several flags you can specify when using the `valkeyOptions` help
 | --- | --- |
 | `VALKEY_OPT_NONBLOCK` | Tells libvalkey to make a non-blocking connection. |
 | `VALKEY_OPT_REUSEADDR` | Tells libvalkey to set the [SO_REUSEADDR](https://man7.org/linux/man-pages/man7/socket.7.html) socket option |
-| `VALKEY_OPT_PREFER_IPV4`<br>`VALKEY_OPT_PREFER_IPV6`<br>`VALKEY_OPT_PREFER_IP_UNSPEC` | Informs libvalkey to either prefer IPv4 or IPv6 when invoking [getaddrinfo](https://man7.org/linux/man-pages/man3/gai_strerror.3.html).  `VALKEY_OPT_PREFER_IP_UNSPEC` will cause libvalkey to specify `AF_UNSPEC` in the getaddrinfo call, which means both IPv4 and IPv6 addresses will be searched simultaneously.<br>Libvalkey prefers IPv4 by default. |
+| `VALKEY_OPT_PREFER_IPV4`<br>`VALKEY_OPT_PREFER_IPV6`<br>`VALKEY_OPT_PREFER_IP_UNSPEC` | Informs libvalkey to either prefer IPv4 or IPv6 when performing DNS resolution.  `VALKEY_OPT_PREFER_IP_UNSPEC` will resolve both IPv4 and IPv6 addresses simultaneously.<br>Libvalkey prefers IPv4 by default. |
 | `VALKEY_OPT_NO_PUSH_AUTOFREE` | Tells libvalkey to not install the default RESP3 PUSH handler (which just intercepts and frees the replies).  This is useful in situations where you want to process these messages in-band. |
-| `VALKEY_OPT_NOAUTOFREEREPLIES` | **ASYNC**: tells libvalkey not to automatically invoke `freeReplyObject` after executing the reply callback. |
+| `VALKEY_OPT_NOAUTOFREEREPLIES` | **ASYNC**: tells libvalkey not to automatically invoke `valkeyFreeReplyObject` after executing the reply callback. |
 | `VALKEY_OPT_NOAUTOFREE` | **ASYNC**: Tells libvalkey not to automatically free the `valkeyAsyncContext` on connection/communication failure, but only if the user makes an explicit call to `valkeyAsyncDisconnect` or `valkeyAsyncFree` |
 | `VALKEY_OPT_MPTCP` | Tells libvalkey to use multipath TCP (MPTCP). Note that only when both the server and client are using MPTCP do they establish an MPTCP connection between them; otherwise, they use a regular TCP connection instead. |
 
@@ -99,7 +110,7 @@ if (reply == NULL) {
 }
 
 printf("New value of 'counter' is %lld\n", reply->integer);
-freeReplyObject(reply);
+valkeyFreeReplyObject(reply);
 ```
 
 If you need to deliver binary safe strings to the server, you can use the `%b` format specifier which requires you to pass the length as well.
@@ -113,7 +124,7 @@ Commands may also be constructed by sending an array of arguments along with an 
 
 ```c
 const char *argv[] = {"SET", "captain", "James Kirk"};
-sonst size_t argvlens[] = {3, 7, 10};
+const size_t argvlens[] = {3, 7, 10};
 
 valkeyReply *reply = valkeyCommandArgv(ctx, 3, argv, argvlens);
 // Handle error conditions similarly to `valkeyCommand`
@@ -146,12 +157,12 @@ When a `valkeyReply` is returned, you should test the `valkeyReply->type` field 
 
 ### Disconnecting/cleanup
 
-When libvalkey returns non-null `valkeyReply` struts you are responsible for freeing them with `freeReplyObject`.  In order to disconnect and free the context simply call `valkeyFree`.
+When libvalkey returns non-null `valkeyReply` structs you are responsible for freeing them with `valkeyFreeReplyObject`.  In order to disconnect and free the context simply call `valkeyFree`.
 
 ```c
 valkeyReply *reply = valkeyCommand(ctx, "set %s %s", "foo", "bar");
 // Error handling ...
-freeReplyObject(reply);
+valkeyFreeReplyObject(reply);
 
 // Disconnect and free context
 valkeyFree(ctx);
@@ -183,7 +194,7 @@ for (size_t i = 0; i < 100000; i++) {
     }
 
     printf("INCRBY key:%zu => %lld\n", i, reply->integer);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 }
 ```
 
@@ -195,7 +206,7 @@ assert(reply != NULL && !c->err);
 
 while (valkeyGetReply(c, (void**)&reply) == VALKEY_OK) {
     // Do something with the message...
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 }
 ```
 
@@ -228,10 +239,20 @@ context->reader->maxbuf = 0;
 
 #### Maximum array elements
 
-By default, libvalkey will refuse to parse array-like replies if they have more than 2^32-1 or 4,294,967,295 elements. This value can be set to any arbitrary 64-bit value or zero which just means "no limit".
+By default, libvalkey will refuse to parse array-like replies if they have more than 2^26 or 67,108,864 elements. For maps and attributes, this limit counts key-value pairs. This value can be increased for larger replies or set to zero to disable the configured limit; size and overflow checks still apply.
+
+The default reply builder initially allocates space for at most 1,024 element pointers per aggregate, then doubles the vector as elements arrive, up to the declared size. While a reply is incomplete, its `elements` field counts allocated slots; once complete, it contains the declared element count (twice the pair count for maps and attributes).
 
 ```c
 context->reader->maxelements = 0;
+```
+
+#### Maximum reply nesting depth
+
+By default, the libvalkey reply parser limits nested aggregate replies to a depth of `VALKEY_READER_MAX_REPLY_DEPTH` (currently 1024). If you need to process replies nested more deeply, you can increase the value or set it to zero, meaning unlimited.
+
+```c
+context->reader->maxdepth = 0;
 ```
 
 #### RESP3 Push Replies
@@ -313,8 +334,8 @@ if (ac == NULL) {
 // If we're using libev
 valkeyLibevAttach(EV_DEFAULT_ ac);
 
-valkeySetConnectCallback(ac, my_connect_callback);
-valkeySetDisconnectCallback(ac, my_disconnect_callback);
+valkeyAsyncSetConnectCallback(ac, my_connect_callback);
+valkeyAsyncSetDisconnectCallback(ac, my_disconnect_callback);
 
 ev_run(EV_DEFAULT_ 0);
 ```
@@ -323,6 +344,45 @@ The asynchronous context _should_ hold a connect callback function that is calle
 
 It _can_ also hold a disconnect callback function that is called when the connection is disconnected (either because of an error or per user request).
 The context object is always freed after the disconnect callback fired.
+
+#### Attaching an adapter via connection options
+
+The example above uses the two-step pattern: create the context, then attach an event-loop adapter separately.
+As an alternative, you can specify the adapter as part of the `valkeyOptions` using the `attach_fn` and `attach_data` fields.
+When set, `valkeyAsyncConnectWithOptions()` attaches the adapter and registers the file descriptor with the event loop for you, in a single call.
+If the connect fails immediately, `ac->err` is set and `attach_fn` is not called.
+You can also supply the connect and disconnect callbacks via `async_connect_callback` and `async_disconnect_callback`.
+Together with `attach_fn`, they are registered before the adapter is attached, so no connect event is missed even if the event loop is already running.
+Without `attach_fn`, the connect is only watched once a command is sent after you attach the adapter.
+
+```c
+valkeyOptions options = {0};
+VALKEY_OPTIONS_SET_TCP(&options, "localhost", 6379);
+
+// Specify the event-loop adapter as part of the options.
+options.attach_fn = valkeyLibevAttachAdapter;
+options.attach_data = EV_DEFAULT; // the default libev loop; or a `struct ev_loop *`
+
+// Optionally supply the connect/disconnect callbacks too.
+options.async_connect_callback = my_connect_callback;
+options.async_disconnect_callback = my_disconnect_callback;
+
+valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+if (ac == NULL || ac->err) {
+    fprintf(stderr, "Error: %s\n", ac ? ac->errstr : "OOM");
+    // ... handle error / cleanup ...
+}
+
+ev_run(EV_DEFAULT_ 0);
+```
+
+For TCP connections, the actual connect is deferred until after the context is fully initialized, so the adapter always receives a valid file descriptor and works without modification.
+Unix socket connections connect immediately.
+
+The legacy pattern of attaching the adapter after connecting (as shown in the example above) remains fully supported; all of these option fields are optional.
+The callbacks can still be set afterwards with `valkeyAsyncSetConnectCallback` / `valkeyAsyncSetDisconnectCallback`.
+Setting them via the options together with `attach_fn` ensures they are in place before the adapter is attached.
+`valkeyConnectWithOptions()` ignores `attach_fn`.
 
 ### Executing commands
 

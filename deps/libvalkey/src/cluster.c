@@ -39,8 +39,8 @@
 #include "alloc.h"
 #include "command.h"
 #include "dict.h"
+#include "valkey_private.h"
 #include "vkutil.h"
-#include "dict.h"
 
 #include <sds.h>
 
@@ -350,11 +350,11 @@ static int authenticate(valkeyClusterContext *cc, valkeyContext *c) {
         goto error;
     }
 
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     return VALKEY_OK;
 
 error:
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     return VALKEY_ERR;
 }
@@ -371,10 +371,10 @@ static int select_db(valkeyClusterContext *cc, valkeyContext *c) {
     }
     if (reply->type == VALKEY_REPLY_ERROR) {
         valkeyClusterSetError(cc, VALKEY_ERR_OTHER, reply->str);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         return VALKEY_ERR;
     }
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     return VALKEY_OK;
 }
 
@@ -470,20 +470,52 @@ static void cluster_nodes_swap_ctx(dict *nodes_f, dict *nodes_t) {
 }
 
 /**
+ * Parse a node entry from a "cluster slots" sub-reply.
+ * Returns VALKEY_OK with host/port set, or VALKEY_ERR with error set on cc.
+ * The returned host pointer is either from the reply or from c->tcp.host
+ * since an unknown endpoint (NIL or empty string) means the same address
+ * as we sent this command to.
+ */
+static int parseClusterSlotsNodeEntry(valkeyClusterContext *cc, valkeyContext *c,
+                                      valkeyReply *elem_nodes, char **host_out,
+                                      int *port_out) {
+    if (elem_nodes->type != VALKEY_REPLY_ARRAY || elem_nodes->elements < 2) {
+        valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
+                              "Invalid node array in slot response");
+        return VALKEY_ERR;
+    }
+
+    valkeyReply *elem_ip = elem_nodes->element[0];
+    valkeyReply *elem_port = elem_nodes->element[1];
+
+    /* Validate ip element. Accept a NIL type since we handle unknown
+     * endpoints by using the address we sent the command to. */
+    if (elem_ip == NULL || (elem_ip->type != VALKEY_REPLY_STRING &&
+                            elem_ip->type != VALKEY_REPLY_NIL)) {
+        valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid node address");
+        return VALKEY_ERR;
+    }
+
+    if (elem_port == NULL || elem_port->type != VALKEY_REPLY_INTEGER ||
+        elem_port->integer < 1 || elem_port->integer > UINT16_MAX) {
+        valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid port");
+        return VALKEY_ERR;
+    }
+
+    /* An unknown endpoint (NIL or empty string) means the same address
+     * as we sent this command to. */
+    *host_out = (elem_ip->len > 0) ? elem_ip->str : c->tcp.host;
+    *port_out = (int)elem_port->integer;
+    return VALKEY_OK;
+}
+
+/**
  * Parse the "cluster slots" command reply to nodes dict.
  */
 static dict *parse_cluster_slots(valkeyClusterContext *cc, valkeyContext *c,
                                  valkeyReply *reply) {
-    int ret;
     cluster_slot *slot = NULL;
     dict *nodes = NULL;
-    dictEntry *den;
-    valkeyReply *elem_slots;
-    valkeyReply *elem_slots_begin, *elem_slots_end;
-    valkeyReply *elem_nodes;
-    valkeyReply *elem_ip, *elem_port;
-    valkeyClusterNode *primary = NULL, *replica;
-    uint32_t i, idx;
 
     if (reply->type != VALKEY_REPLY_ARRAY) {
         valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Unexpected reply type");
@@ -495,149 +527,80 @@ static dict *parse_cluster_slots(valkeyClusterContext *cc, valkeyContext *c,
     }
 
     nodes = dictCreate(&clusterNodesDictType);
-    if (nodes == NULL) {
+    if (nodes == NULL)
         goto oom;
-    }
 
-    for (i = 0; i < reply->elements; i++) {
-        elem_slots = reply->element[i];
-        if (elem_slots->type != VALKEY_REPLY_ARRAY ||
-            elem_slots->elements < 3) {
+    for (uint32_t i = 0; i < reply->elements; i++) {
+        valkeyReply *elem_slots = reply->element[i];
+        if (elem_slots->type != VALKEY_REPLY_ARRAY || elem_slots->elements < 3) {
             valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
-                                  "Command(cluster slots) reply error: "
-                                  "first sub_reply is not an array.");
+                                  "Invalid array in cluster slots response");
             goto error;
         }
 
-        slot = cluster_slot_create(NULL);
-        if (slot == NULL) {
-            goto oom;
+        /* Parse slot range (elements 0 and 1). */
+        if (elem_slots->element[0]->type != VALKEY_REPLY_INTEGER) {
+            valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
+                                  "Start slot range is not an integer");
+            goto error;
+        }
+        if (elem_slots->element[1]->type != VALKEY_REPLY_INTEGER) {
+            valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
+                                  "End slot range is not an integer");
+            goto error;
+        }
+        uint32_t slot_start = (uint32_t)elem_slots->element[0]->integer;
+        uint32_t slot_end = (uint32_t)elem_slots->element[1]->integer;
+        if (slot_start > slot_end || slot_end >= VALKEYCLUSTER_SLOTS) {
+            valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid slot range");
+            goto error;
         }
 
-        // one slots region
-        for (idx = 0; idx < elem_slots->elements; idx++) {
-            if (idx == 0) {
-                elem_slots_begin = elem_slots->element[idx];
-                if (elem_slots_begin->type != VALKEY_REPLY_INTEGER) {
-                    valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
-                                          "Command(cluster slots) reply error: "
-                                          "slot begin is not an integer.");
-                    goto error;
-                }
-                slot->start = (int)(elem_slots_begin->integer);
-            } else if (idx == 1) {
-                elem_slots_end = elem_slots->element[idx];
-                if (elem_slots_end->type != VALKEY_REPLY_INTEGER) {
-                    valkeyClusterSetError(cc, VALKEY_ERR_OTHER,
-                                          "Command(cluster slots) reply error: "
-                                          "slot end is not an integer.");
-                    goto error;
-                }
+        /* Parse primary node (element 2). */
+        char *host;
+        int port;
+        if (parseClusterSlotsNodeEntry(cc, c, elem_slots->element[2], &host, &port) != VALKEY_OK)
+            goto error;
 
-                slot->end = (int)(elem_slots_end->integer);
+        /* Find or create the primary node. */
+        valkeyClusterNode *primary;
+        sds address = sdsnew(host);
+        if (address == NULL)
+            goto oom;
+        address = sdscatfmt(address, ":%i", port);
+        if (address == NULL)
+            goto oom;
 
-                if (slot->start > slot->end) {
-                    valkeyClusterSetError(
-                        cc, VALKEY_ERR_OTHER,
-                        "Command(cluster slots) reply error: "
-                        "slot begin is bigger than slot end.");
-                    goto error;
-                }
-            } else {
-                elem_nodes = elem_slots->element[idx];
-                if (elem_nodes->type != VALKEY_REPLY_ARRAY ||
-                    elem_nodes->elements < 2) {
-                    valkeyClusterSetError(
-                        cc, VALKEY_ERR_OTHER,
-                        "Command(cluster slots) reply error: "
-                        "nodes sub_reply is not a correct array.");
-                    goto error;
-                }
+        dictEntry *den = dictFind(nodes, address);
+        if (den != NULL) {
+            sdsfree(address);
+            primary = dictGetVal(den);
+        } else {
+            sdsfree(address);
+            primary = node_get_with_slots(cc, host, port, VALKEY_ROLE_PRIMARY);
+            if (primary == NULL)
+                goto error;
 
-                elem_ip = elem_nodes->element[0];
-                elem_port = elem_nodes->element[1];
+            sds key = sdsnewlen(primary->addr, sdslen(primary->addr));
+            if (key == NULL) {
+                freeValkeyClusterNode(primary);
+                goto oom;
+            }
+            if (dictAdd(nodes, key, primary) != DICT_OK) {
+                sdsfree(key);
+                freeValkeyClusterNode(primary);
+                goto oom;
+            }
 
-                /* Validate ip element. Accept a NULL value ip (NIL type) since
-                 * we will handle the unknown endpoint special. */
-                if (elem_ip == NULL || (elem_ip->type != VALKEY_REPLY_STRING &&
-                                        elem_ip->type != VALKEY_REPLY_NIL)) {
-                    valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid node address");
-                    goto error;
-                }
-
-                /* Validate port element. */
-                if (elem_port == NULL || elem_port->type != VALKEY_REPLY_INTEGER ||
-                    (elem_port->integer < 1 || elem_port->integer > UINT16_MAX)) {
-                    valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid port");
-                    goto error;
-                }
-
-                /* Get the received ip/host. According to the docs an unknown
-                 * endpoint or an empty string can be treated as it means
-                 * the same address as we sent this command to.
-                 * An unknown endpoint has the type VALKEY_REPLY_NIL and its
-                 * length is initiated to zero. */
-                char *host = (elem_ip->len > 0) ? elem_ip->str : c->tcp.host;
-                if (host == NULL) {
-                    goto oom;
-                }
-                int port = elem_port->integer;
-
-                if (idx == 2) {
-                    /* Parse a primary node. */
-                    sds address = sdsnew(host);
-                    if (address == NULL) {
-                        goto oom;
-                    }
-                    address = sdscatfmt(address, ":%i", port);
-                    if (address == NULL) {
-                        goto oom;
-                    }
-
-                    den = dictFind(nodes, address);
-                    sdsfree(address);
-                    if (den != NULL) {
-                        /* Skip parsing this primary node since it's already known. */
-                        primary = dictGetVal(den);
-                        ret = cluster_slot_ref_node(slot, primary);
-                        if (ret != VALKEY_OK) {
-                            goto oom;
-                        }
-
-                        slot = NULL;
-                        break;
-                    }
-
-                    primary = node_get_with_slots(cc, host, port, VALKEY_ROLE_PRIMARY);
-                    if (primary == NULL) {
+            /* Parse replica nodes (elements 3+). */
+            if (cc->flags & VALKEY_FLAG_PARSE_REPLICAS) {
+                for (uint32_t idx = 3; idx < elem_slots->elements; idx++) {
+                    if (parseClusterSlotsNodeEntry(cc, c, elem_slots->element[idx], &host, &port) != VALKEY_OK)
                         goto error;
-                    }
 
-                    sds key = sdsnewlen(primary->addr, sdslen(primary->addr));
-                    if (key == NULL) {
-                        freeValkeyClusterNode(primary);
-                        goto oom;
-                    }
-
-                    ret = dictAdd(nodes, key, primary);
-                    if (ret != DICT_OK) {
-                        sdsfree(key);
-                        freeValkeyClusterNode(primary);
-                        goto oom;
-                    }
-
-                    ret = cluster_slot_ref_node(slot, primary);
-                    if (ret != VALKEY_OK) {
-                        goto oom;
-                    }
-
-                    slot = NULL;
-                } else if (cc->flags & VALKEY_FLAG_PARSE_REPLICAS) {
-                    replica = node_get_with_slots(cc, host, port,
-                                                  VALKEY_ROLE_REPLICA);
-                    if (replica == NULL) {
+                    valkeyClusterNode *replica = node_get_with_slots(cc, host, port, VALKEY_ROLE_REPLICA);
+                    if (replica == NULL)
                         goto error;
-                    }
 
                     if (primary->replicas == NULL) {
                         primary->replicas = listCreate();
@@ -645,10 +608,8 @@ static dict *parse_cluster_slots(valkeyClusterContext *cc, valkeyContext *c,
                             freeValkeyClusterNode(replica);
                             goto oom;
                         }
-
                         primary->replicas->free = listClusterNodeDestructor;
                     }
-
                     if (listAddNodeTail(primary->replicas, replica) == NULL) {
                         freeValkeyClusterNode(replica);
                         goto oom;
@@ -656,6 +617,16 @@ static dict *parse_cluster_slots(valkeyClusterContext *cc, valkeyContext *c,
                 }
             }
         }
+
+        /* Create slot entry and link to primary. */
+        slot = cluster_slot_create(NULL);
+        if (slot == NULL)
+            goto oom;
+        slot->start = slot_start;
+        slot->end = slot_end;
+        if (cluster_slot_ref_node(slot, primary) != VALKEY_OK)
+            goto oom;
+        slot = NULL;
     }
 
     return nodes;
@@ -939,7 +910,7 @@ static dict *parse_cluster_nodes(valkeyClusterContext *cc, valkeyContext *c, val
         line = lines;
         lines = p + 1; /* Start of next line. */
 
-        char *primary_id;
+        char *primary_id = NULL;
         valkeyClusterNode *node;
         if (parse_cluster_nodes_line(cc, c, line, &node, add_replicas ? &primary_id : NULL) != VALKEY_OK)
             goto error;
@@ -1023,18 +994,16 @@ static int clusterUpdateRouteSendCommand(valkeyClusterContext *cc,
     return VALKEY_OK;
 }
 
-/* Receives and handles a CLUSTER SLOTS or CLUSTER NODES reply from node with
- * context c. */
+/* Handle a CLUSTER SLOTS or CLUSTER NODES reply, reading it if still pending. */
 static int clusterUpdateRouteHandleReply(valkeyClusterContext *cc,
-                                         valkeyContext *c) {
-    valkeyReply *reply = NULL;
-    if (valkeyGetReply(c, (void **)&reply) != VALKEY_OK) {
+                                         valkeyContext *c, valkeyReply *reply) {
+    if (reply == NULL && valkeyGetReply(c, (void **)&reply) != VALKEY_OK) {
         valkeyClusterSetError(cc, c->err, c->errstr);
         return VALKEY_ERR;
     }
     if (reply->type == VALKEY_REPLY_ERROR) {
         valkeyClusterSetError(cc, VALKEY_ERR_OTHER, reply->str);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         return VALKEY_ERR;
     }
 
@@ -1044,7 +1013,7 @@ static int clusterUpdateRouteHandleReply(valkeyClusterContext *cc,
     } else {
         nodes = parse_cluster_slots(cc, c, reply);
     }
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     return updateNodesAndSlotmap(cc, nodes);
 }
 
@@ -1159,7 +1128,7 @@ int valkeyClusterUpdateSlotmap(valkeyClusterContext *cc) {
         if (c == NULL)
             continue;
         if (clusterUpdateRouteSendCommand(cc, c) != VALKEY_OK ||
-            clusterUpdateRouteHandleReply(cc, c) != VALKEY_OK) {
+            clusterUpdateRouteHandleReply(cc, c, NULL) != VALKEY_OK) {
             valkeyFree(node->con);
             node->con = NULL;
             continue;
@@ -1583,13 +1552,19 @@ valkeyContext *valkeyClusterGetValkeyContext(valkeyClusterContext *cc,
                 cc->on_connect(c, c->err ? VALKEY_ERR : VALKEY_OK);
             }
 
-            if (cc->tls && cc->tls_init_fn(c, cc->tls) != VALKEY_OK) {
+            if (c->err == 0) {
+                if (cc->tls && cc->tls_init_fn(c, cc->tls) != VALKEY_OK) {
+                    valkeyClusterSetError(cc, c->err, c->errstr);
+                } else if (authenticate(cc, c) != VALKEY_OK ||
+                           select_db(cc, c) != VALKEY_OK) {
+                    /* authenticate() and select_db() set cc->err when failing.
+                     * Fail the connection so it's not used unauthenticated. */
+                    if (c->err == 0)
+                        valkeySetError(c, cc->err, cc->errstr);
+                }
+            } else {
                 valkeyClusterSetError(cc, c->err, c->errstr);
             }
-            /* Authenticate and select a logical database when configured.
-             * cc->err and cc->errstr are set when failing. */
-            authenticate(cc, c);
-            select_db(cc, c);
         }
 
         return c;
@@ -1776,6 +1751,17 @@ static valkeyClusterNode *getNodeFromRedirectReply(valkeyClusterContext *cc,
         valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Failed to parse redirect");
         return NULL;
     }
+
+    /* Parse and validate the slot. */
+    int slot_num = 0;
+    if (slotptr != NULL) {
+        slot_num = vk_atoi(slot, strlen(slot));
+        if (slot_num < 0 || slot_num >= VALKEYCLUSTER_SLOTS) {
+            valkeyClusterSetError(cc, VALKEY_ERR_OTHER, "Invalid slot in redirect");
+            return NULL;
+        }
+    }
+
     /* Find the last occurrence of the port separator since
      * IPv6 addresses can contain ':' */
     if ((p = strrchr(addr, ':')) == NULL) {
@@ -1820,9 +1806,9 @@ static valkeyClusterNode *getNodeFromRedirectReply(valkeyClusterContext *cc,
         }
     }
 
-    /* Parse slot if requested. */
+    /* Return the slot when requested. */
     if (slotptr != NULL) {
-        *slotptr = vk_atoi(slot, strlen(slot));
+        *slotptr = slot_num;
     }
 
     /* Get the node if already known. */
@@ -1865,6 +1851,8 @@ oom:
 static void *valkey_cluster_command_execute(valkeyClusterContext *cc,
                                             struct cmd *command) {
     void *reply = NULL;
+    void *slotmap_reply = NULL;
+    replyErrorType error_type = CLUSTER_NO_ERROR;
     valkeyClusterNode *node;
     valkeyContext *c = NULL;
     valkeyContext *c_updating_route = NULL;
@@ -1905,8 +1893,26 @@ retry:
         }
     }
 
-moved_retry:
-ask_retry:
+send_command:
+    /* Read any pending slotmap reply before reusing this connection for
+     * ASKING or the command. Applying it now could free the target node. */
+    if (c == c_updating_route && slotmap_reply == NULL &&
+        valkeyGetReply(c, &slotmap_reply) != VALKEY_OK) {
+        valkeyClusterSetError(cc, c->err, c->errstr);
+        cc->need_update_route = 1;
+        c_updating_route = NULL;
+        goto error;
+    }
+
+    if (error_type == CLUSTER_ERR_ASK) {
+        reply = valkeyCommand(c, VALKEY_COMMAND_ASKING);
+        if (reply == NULL) {
+            valkeyClusterSetError(cc, c->err, c->errstr);
+            goto error;
+        }
+        valkeyFreeReplyObject(reply);
+        reply = NULL;
+    }
 
     if (valkeyAppendFormattedCommand(c, command->cmd, command->clen) !=
         VALKEY_OK) {
@@ -1931,7 +1937,7 @@ ask_retry:
         goto error;
     }
 
-    replyErrorType error_type = getReplyErrorType(reply);
+    error_type = getReplyErrorType(reply);
     if (error_type > CLUSTER_NO_ERROR && error_type < CLUSTER_ERR_OTHER) {
         cc->retry_count++;
         if (cc->retry_count > cc->max_retry_count) {
@@ -1944,7 +1950,7 @@ ask_retry:
         switch (error_type) {
         case CLUSTER_ERR_MOVED:
             node = getNodeFromRedirectReply(cc, c, reply, &slot);
-            freeReplyObject(reply);
+            valkeyFreeReplyObject(reply);
             reply = NULL;
 
             if (node == NULL) {
@@ -1979,14 +1985,14 @@ ask_retry:
                 goto error;
             }
 
-            goto moved_retry;
+            goto send_command;
         case CLUSTER_ERR_ASK:
             node = getNodeFromRedirectReply(cc, c, reply, NULL);
             if (node == NULL) {
                 goto error;
             }
 
-            freeReplyObject(reply);
+            valkeyFreeReplyObject(reply);
             reply = NULL;
 
             c = valkeyClusterGetValkeyContext(cc, node);
@@ -1997,19 +2003,10 @@ ask_retry:
                 goto error;
             }
 
-            reply = valkeyCommand(c, VALKEY_COMMAND_ASKING);
-            if (reply == NULL) {
-                valkeyClusterSetError(cc, c->err, c->errstr);
-                goto error;
-            }
-
-            freeReplyObject(reply);
-            reply = NULL;
-
-            goto ask_retry;
+            goto send_command;
         case CLUSTER_ERR_TRYAGAIN:
         case CLUSTER_ERR_CLUSTERDOWN:
-            freeReplyObject(reply);
+            valkeyFreeReplyObject(reply);
             reply = NULL;
             goto retry;
 
@@ -2023,20 +2020,19 @@ ask_retry:
 
 error:
     if (reply) {
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = NULL;
     }
 
 done:
     if (c_updating_route) {
-        /* Deferred CLUSTER SLOTS or CLUSTER NODES in progress. Wait for the
-         * reply and handle it. */
-        if (clusterUpdateRouteHandleReply(cc, c_updating_route) != VALKEY_OK) {
+        if (clusterUpdateRouteHandleReply(cc, c_updating_route, slotmap_reply) !=
+            VALKEY_OK) {
             /* Clear error and update synchronously using another node. */
             valkeyClusterClearError(cc);
             if (valkeyClusterUpdateSlotmap(cc) != VALKEY_OK) {
                 /* Clear the reply to indicate failure. */
-                freeReplyObject(reply);
+                valkeyFreeReplyObject(reply);
                 reply = NULL;
             }
         }
@@ -2190,7 +2186,7 @@ void *valkeyClustervCommandToNode(valkeyClusterContext *cc,
 
     if (updating_slotmap) {
         /* Handle reply from pipelined CLUSTER SLOTS or CLUSTER NODES. */
-        if (clusterUpdateRouteHandleReply(cc, c) != VALKEY_OK) {
+        if (clusterUpdateRouteHandleReply(cc, c, NULL) != VALKEY_OK) {
             /* Ignore error. Update will be triggered on the next command. */
             valkeyClusterClearError(cc);
         }
@@ -2544,7 +2540,7 @@ void valkeyClusterReset(valkeyClusterContext *cc) {
         do {
             status = valkeyClusterGetReply(cc, &reply);
             if (status == VALKEY_OK) {
-                freeReplyObject(reply);
+                valkeyFreeReplyObject(reply);
             } else {
                 valkeyClusterClearAll(cc);
                 break;
@@ -2656,6 +2652,11 @@ valkeyClusterGetValkeyAsyncContext(valkeyClusterAsyncContext *acc,
     options.connect_timeout = acc->cc.connect_timeout;
     options.command_timeout = acc->cc.command_timeout;
     options.options = acc->cc.options;
+    options.async_connect_callback = acc->onConnect;
+    options.async_disconnect_callback = acc->onDisconnect;
+    /* Attach during the connect so the adapter watches for its completion. */
+    options.attach_fn = acc->attach_fn;
+    options.attach_data = acc->attach_data;
 
     node->lastConnectionAttempt = vk_usec_now();
 
@@ -2702,24 +2703,6 @@ valkeyClusterGetValkeyAsyncContext(valkeyClusterAsyncContext *acc,
             valkeyAsyncFree(ac);
             return NULL;
         }
-    }
-
-    if (acc->attach_fn) {
-        ret = acc->attach_fn(ac, acc->attach_data);
-        if (ret != VALKEY_OK) {
-            valkeyClusterAsyncSetError(acc, VALKEY_ERR_OTHER,
-                                       "Failed to attach event adapter");
-            valkeyAsyncFree(ac);
-            return NULL;
-        }
-    }
-
-    if (acc->onConnect) {
-        valkeyAsyncSetConnectCallback(ac, acc->onConnect);
-    }
-
-    if (acc->onDisconnect) {
-        valkeyAsyncSetDisconnectCallback(ac, acc->onDisconnect);
     }
 
     ac->data = node;
@@ -2938,6 +2921,11 @@ static void throttledUpdateSlotMapAsync(valkeyClusterAsyncContext *acc,
     }
 }
 
+/* Callback for async cluster commands. Handles redirects (MOVED/ASK),
+ * retries (TRYAGAIN/CLUSTERDOWN), and delivers the final reply to the user.
+ * On success or unrecoverable failure, the user callback is always invoked
+ * with the reply on success, or with NULL when an error occurred (check
+ * acc->err for details). */
 static void valkeyClusterAsyncCallback(valkeyAsyncContext *ac, void *r,
                                        void *privdata) {
     int ret;
@@ -2949,27 +2937,26 @@ static void valkeyClusterAsyncCallback(valkeyAsyncContext *ac, void *r,
     valkeyClusterNode *node;
     struct cmd *command;
 
-    if (cad == NULL) {
-        goto error;
-    }
+    assert(cad != NULL);
+    if (cad == NULL)
+        return;
 
     acc = cad->acc;
+    assert(acc != NULL);
     if (acc == NULL) {
-        goto error;
+        cluster_async_data_free(cad);
+        return;
     }
 
     cc = &acc->cc;
-    if (cc == NULL) {
-        goto error;
-    }
 
     command = cad->command;
-    if (command == NULL) {
-        goto error;
-    }
+    assert(command != NULL);
+    if (command == NULL)
+        goto done;
 
     if (reply == NULL) {
-        /* Copy reply specific error from libvalkey */
+        /* Copy error from the underlying context. */
         valkeyClusterAsyncSetError(acc, ac->err, ac->errstr);
 
         node = (valkeyClusterNode *)ac->data;
@@ -2985,6 +2972,7 @@ static void valkeyClusterAsyncCallback(valkeyAsyncContext *ac, void *r,
     if (cad->retry_count == NO_RETRY || cc->flags & VALKEY_FLAG_DISCONNECTING)
         goto done;
 
+    /* Handle cluster redirect and retry errors. */
     replyErrorType error_type = getReplyErrorType(reply);
     if (error_type > CLUSTER_NO_ERROR && error_type < CLUSTER_ERR_OTHER) {
         cad->retry_count++;
@@ -3010,9 +2998,12 @@ static void valkeyClusterAsyncCallback(valkeyAsyncContext *ac, void *r,
             if (slot >= 0) {
                 cc->table[slot] = node;
             }
-            ac_retry = valkeyClusterGetValkeyAsyncContext(acc, node);
 
+            ac_retry = valkeyClusterGetValkeyAsyncContext(acc, node);
+            if (ac_retry == NULL)
+                goto done;
             break;
+
         case CLUSTER_ERR_ASK:
             node = getNodeFromRedirectReply(cc, &ac->c, reply, NULL);
             if (node == NULL) {
@@ -3021,57 +3012,35 @@ static void valkeyClusterAsyncCallback(valkeyAsyncContext *ac, void *r,
             }
 
             ac_retry = valkeyClusterGetValkeyAsyncContext(acc, node);
-            if (ac_retry == NULL) {
-                /* Specific error already set */
+            if (ac_retry == NULL)
                 goto done;
-            }
 
-            ret =
-                valkeyAsyncCommand(ac_retry, NULL, NULL, VALKEY_COMMAND_ASKING);
-            if (ret != VALKEY_OK) {
-                goto error;
-            }
-
+            ret = valkeyAsyncCommand(ac_retry, NULL, NULL, VALKEY_COMMAND_ASKING);
+            if (ret != VALKEY_OK)
+                goto done;
             break;
+
         case CLUSTER_ERR_TRYAGAIN:
         case CLUSTER_ERR_CLUSTERDOWN:
             ac_retry = ac;
-
             break;
-        default:
 
+        default:
             goto done;
         }
 
-        goto retry;
+        /* Retry the command on the selected connection. */
+        ret = valkeyAsyncFormattedCommand(ac_retry, valkeyClusterAsyncCallback,
+                                          cad, command->cmd, command->clen);
+        if (ret == VALKEY_OK)
+            return; /* Ownership of cad transferred to retry callback. */
+        /* Retry failed, fall through to notify the user. */
     }
 
 done:
-
-    if (acc->err) {
-        cad->callback(acc, NULL, cad->privdata);
-    } else {
-        cad->callback(acc, r, cad->privdata);
-    }
-
+    /* Deliver result to the user callback. */
+    cad->callback(acc, acc->err ? NULL : r, cad->privdata);
     valkeyClusterAsyncClearError(acc);
-
-    cluster_async_data_free(cad);
-
-    return;
-
-retry:
-
-    ret = valkeyAsyncFormattedCommand(ac_retry, valkeyClusterAsyncCallback, cad,
-                                      command->cmd, command->clen);
-    if (ret != VALKEY_OK) {
-        goto error;
-    }
-
-    return;
-
-error:
-
     cluster_async_data_free(cad);
 }
 
@@ -3427,12 +3396,12 @@ valkeyClusterNode *valkeyClusterNodeNext(valkeyClusterNodeIterator *iter) {
 }
 
 /* Get hash slot for given key string, which can include hash tags */
-unsigned int valkeyClusterGetSlotByKey(char *key) {
-    return keyHashSlot(key, strlen(key));
+unsigned int valkeyClusterGetSlotByKey(char *key, size_t keylen) {
+    return keyHashSlot(key, (int)keylen);
 }
 
 /* Get node that handles given key string, which can include hash tags */
 valkeyClusterNode *valkeyClusterGetNodeByKey(valkeyClusterContext *cc,
-                                             char *key) {
-    return node_get_by_table(cc, keyHashSlot(key, strlen(key)));
+                                             char *key, size_t keylen) {
+    return node_get_by_table(cc, keyHashSlot(key, (int)keylen));
 }

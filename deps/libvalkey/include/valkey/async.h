@@ -121,6 +121,14 @@ typedef struct valkeyAsyncContext {
 
     /* Any configured RESP3 PUSH handler */
     valkeyAsyncPushFn *push_cb;
+
+    /* Internal timer state */
+    struct valkeyTimerList *timer_list;
+    struct valkeyTimer *connect_timer;
+    struct valkeyTimer *command_timer;
+
+    /* Replies received since command timeout timer was started. */
+    int timeout_reply_count;
 } valkeyAsyncContext;
 
 LIBVALKEY_API valkeyAsyncContext *valkeyAsyncConnectWithOptions(const valkeyOptions *options);

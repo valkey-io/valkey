@@ -67,12 +67,14 @@ server2=$!
 wait $syncpid1 $syncpid2;
 
 # Run client
-timeout 3s "$clientprog" --events 127.0.0.1:7403 > "$testname.out" <<'EOF'
+timeout 5s "$clientprog" --events 127.0.0.1:7403 > "$testname.out" <<'EOF'
 GET foo
 !sleep
 GET foo
 !sleep
 GET foo
+# Allow slotmap update to finish.
+!sleep
 # Test 3
 GET foo
 EOF
@@ -96,8 +98,10 @@ if [ $clientexit -ne 0 ]; then
     exit $clientexit
 fi
 
-# Check the output from clusterclient
-expected="Event: slotmap-updated
+# Check the output from clusterclient, which depends on timing.
+# Test 2 sends the slotmap update and the retried GET to different nodes.
+# The update finishes before the retried GET.
+expected1="Event: slotmap-updated
 Event: ready
 bar
 Event: slotmap-updated
@@ -107,7 +111,20 @@ bar
 Error: MO
 Event: free-context"
 
-echo "$expected" | diff -u - "$testname.out" || exit 99
+# The retried GET finishes before the update.
+expected2="Event: slotmap-updated
+Event: ready
+bar
+Event: slotmap-updated
+bar
+bar
+Event: slotmap-updated
+Error: MO
+Event: free-context"
+
+diff -u "$testname.out" <(echo "$expected1") || \
+    diff -u "$testname.out" <(echo "$expected2") || \
+    exit 99
 
 # Clean up
 rm "$testname.out"

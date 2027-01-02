@@ -63,9 +63,9 @@ See [include/valkey/cluster.h](../include/valkey/cluster.h) for more details.
 
 ```c
 valkeyClusterOptions opt = {
-   .initial_nodes = "127.0.0.1:6379,127.0.0.1:6380"; // Addresses to initially connect to.
-   .options = VALKEY_OPT_USE_CLUSTER_NODES;          // See available option flags below.
-   .password = "password";                           // Authenticate connections using the `AUTH` command.
+   .initial_nodes = "127.0.0.1:6379,127.0.0.1:6380", // Addresses to initially connect to.
+   .options = VALKEY_OPT_USE_CLUSTER_NODES,          // See available option flags below.
+   .password = "password",                           // Authenticate connections using the `AUTH` command.
 };
 
 valkeyClusterContext *cc = valkeyClusterConnectWithOptions(&opt);
@@ -82,7 +82,7 @@ There are also several flags you can specify in `valkeyClusterOptions.options`. 
 | `VALKEY_OPT_USE_REPLICAS` | Tells libvalkey to keep parsed information of replica nodes. |
 | `VALKEY_OPT_BLOCKING_INITIAL_UPDATE` | **ASYNC**: Tells libvalkey to perform the initial slot map update in a blocking fashion. The function call will wait for a slot map update before returning so that the returned context is immediately ready to accept commands. |
 | `VALKEY_OPT_REUSEADDR` | Tells libvalkey to set the [SO_REUSEADDR](https://man7.org/linux/man-pages/man7/socket.7.html) socket option |
-| `VALKEY_OPT_PREFER_IPV4`<br>`VALKEY_OPT_PREFER_IPV6`<br>`VALKEY_OPT_PREFER_IP_UNSPEC` | Informs libvalkey to either prefer IPv4 or IPv6 when invoking [getaddrinfo](https://man7.org/linux/man-pages/man3/gai_strerror.3.html).  `VALKEY_OPT_PREFER_IP_UNSPEC` will cause libvalkey to specify `AF_UNSPEC` in the getaddrinfo call, which means both IPv4 and IPv6 addresses will be searched simultaneously.<br>Libvalkey prefers IPv4 by default. |
+| `VALKEY_OPT_PREFER_IPV4`<br>`VALKEY_OPT_PREFER_IPV6`<br>`VALKEY_OPT_PREFER_IP_UNSPEC` | Informs libvalkey to either prefer IPv4 or IPv6 when performing DNS resolution.  `VALKEY_OPT_PREFER_IP_UNSPEC` will cause libvalkey to resolve both IPv4 and IPv6 addresses simultaneously.<br>Libvalkey prefers IPv4 by default. |
 | `VALKEY_OPT_MPTCP` | Tells libvalkey to use multipath TCP (MPTCP). Note that only when both the server and client are using MPTCP do they establish an MPTCP connection between them; otherwise, they use a regular TCP connection instead. |
 
 ### Executing commands
@@ -100,7 +100,7 @@ if (reply == NULL) {
 } else {
     // Handle reply..
 }
-freeReplyObject(reply);
+valkeyFreeReplyObject(reply);
 ```
 
 Commands will be sent to the cluster node that the client perceives handling the given key.
@@ -160,14 +160,14 @@ if (valkeyClusterGetReply(cc,&reply) != VALKEY_OK) {
     exit(1);
 }
 // Handle the reply for SET here.
-freeReplyObject(reply);
+valkeyFreeReplyObject(reply);
 
 if (valkeyClusterGetReply(cc,&reply) != VALKEY_OK) {
     fprintf(stderr, "Error reading reply %zu: %s\n", i, c->errstr);
     exit(1);
 }
 // Handle the reply for GET here.
-freeReplyObject(reply);
+valkeyFreeReplyObject(reply);
 ```
 
 ### Events
@@ -185,8 +185,8 @@ void event_cb(const valkeyClusterContext *cc, int event, void *privdata) {
 }
 
 valkeyClusterOptions opt = {
-   .event_callback = event_cb;
-   .event_privdata = my_privdata; // User defined data can be provided to the callback.
+   .event_callback = event_cb,
+   .event_privdata = my_privdata, // User defined data can be provided to the callback.
 };
 valkeyClusterContext *cc = valkeyClusterConnectWithOptions(&opt);
 ```
@@ -214,7 +214,7 @@ void connect_cb(const valkeyContext *c, int status) {
 }
 
 valkeyClusterOptions opt = {
-   .connect_callback = connect_cb;
+   .connect_callback = connect_cb,
 };
 valkeyClusterContext *cc = valkeyClusterConnectWithOptions(&opt);
 ```
@@ -239,7 +239,7 @@ but it's also important to configure which event library to use before calling `
 
 ```c
 valkeyClusterOptions options = {
-   .initial_nodes = "127.0.0.1:7000";
+   .initial_nodes = "127.0.0.1:7000",
 };
 
 // Use convenience function to set which event library to use.
@@ -341,9 +341,9 @@ The callbacks can be enabled using the following options when calling `valkeyClu
 
 ```c
 valkeyClusterOptions opt = {
-   .async_connect_callback = connect_cb;
-   .async_disconnect_callback = disconnect_cb;
-}
+   .async_connect_callback = connect_cb,
+   .async_disconnect_callback = disconnect_cb,
+};
 ```
 
 The connect callback function should have the following prototype, aliased to `valkeyConnectCallback`:
@@ -380,8 +380,8 @@ valkeyTLSContext *tls = valkeyCreateTLSContext("ca.crt", NULL, "client.crt",
                                                "client.key", NULL, NULL);
 // Set options to enable TLS on context.
 valkeyClusterOptions opt = {
-   .tls = tls;
-   .tls_init_fn = &valkeyInitiateTLSWithContext;
+   .tls = tls,
+   .tls_init_fn = &valkeyInitiateTLSWithContext,
 };
 
 valkeyClusterContext *cc = valkeyClusterConnectWithOptions(&opt);
@@ -420,7 +420,7 @@ Another way to detect that the slot map has been updated is to [register an even
 
 The list of commands and the position of the first key in the command line is defined in [`src/cmddef.h`](../src/cmddef.h) which is included in this repository.
 It has been generated using the `JSON` files describing the syntax of each command in the Valkey repository, which makes sure we support all commands in Valkey, at least in terms of cluster routing.
-To add support for custom commands defined in modules, you can regenerate `cmddef.h` using the script [`gencommands.py`](../script/gencommands.py).
+To add support for custom commands defined in modules, you can regenerate `cmddef.h` using the script [`gencommands.py`](../scripts/gencommands.py).
 Use the `JSON` files from Valkey and any additional files on the same format as arguments to the script.
 For details, see the comments inside `gencommands.py`.
 

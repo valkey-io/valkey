@@ -38,6 +38,7 @@
 #include "net.h"
 
 #include "async.h"
+#include "dns.h"
 #include "sockcompat.h"
 #include "valkey_private.h"
 
@@ -54,6 +55,28 @@
 #include <sys/types.h>
 #include <time.h>
 
+#ifdef __linux__
+/* Some kernels queue transient ICMP errors even without IP_RECVERR. These
+ * keep reporting readiness until drained, including after connect succeeds. */
+static void valkeyDrainSocketErrorQueue(valkeyFD fd) {
+    int prev_errno = errno;
+
+    for (;;) {
+        char buf[1];
+        struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+        struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+
+        if (recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0)
+            continue;
+        if (errno == EINTR)
+            continue;
+        break;
+    }
+
+    errno = prev_errno;
+}
+#endif
+
 void valkeyNetClose(valkeyContext *c) {
     if (c && c->fd != VALKEY_INVALID_FD) {
         close(c->fd);
@@ -64,8 +87,22 @@ void valkeyNetClose(valkeyContext *c) {
 static ssize_t valkeyNetRead(valkeyContext *c, char *buf, size_t bufcap) {
     ssize_t nread = recv(c->fd, buf, bufcap, 0);
     if (nread == -1) {
-        if ((errno == EWOULDBLOCK && !(c->flags & VALKEY_BLOCK)) || (errno == EINTR)) {
+        if (errno == EINTR) {
             /* Try again later */
+            return 0;
+        } else if (errno == EWOULDBLOCK && !(c->flags & VALKEY_BLOCK)) {
+            int so_error = 0;
+            socklen_t len = sizeof(so_error);
+
+            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &so_error, &len) == -1) {
+                valkeySetErrorFromErrno(c, VALKEY_ERR_IO, "getsockopt(SO_ERROR)");
+                return -1;
+            }
+            if (so_error) {
+                errno = so_error;
+                valkeySetErrorFromErrno(c, VALKEY_ERR_IO, NULL);
+                return -1;
+            }
             return 0;
         } else if (errno == ETIMEDOUT && (c->flags & VALKEY_BLOCK)) {
             /* especially in windows */
@@ -241,21 +278,19 @@ int valkeyContextSetTcpUserTimeout(valkeyContext *c, unsigned int timeout) {
     return VALKEY_OK;
 }
 
-static long valkeyPollMillis(void) {
-#ifndef _MSC_VER
+static uint64_t valkeyPollMillis(void) {
+#ifndef _WIN32
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec * 1000) + now.tv_nsec / 1000000;
+    return ((uint64_t)now.tv_sec * 1000) + now.tv_nsec / 1000000;
 #else
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    return (((long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10;
+    return GetTickCount64();
 #endif
 }
 
 static int valkeyContextWaitReady(valkeyContext *c, long msec) {
     struct pollfd wfd;
-    long end;
+    uint64_t start;
     int res;
 
     if (errno != EINPROGRESS) {
@@ -266,14 +301,15 @@ static int valkeyContextWaitReady(valkeyContext *c, long msec) {
 
     wfd.fd = c->fd;
     wfd.events = POLLOUT;
-    end = msec >= 0 ? valkeyPollMillis() + msec : 0;
+    start = msec >= 0 ? valkeyPollMillis() : 0;
 
     while ((res = poll(&wfd, 1, msec)) <= 0) {
         if (res < 0 && errno != EINTR) {
             valkeySetErrorFromErrno(c, VALKEY_ERR_IO, "poll(2)");
             valkeyNetClose(c);
             return VALKEY_ERR;
-        } else if (res == 0 || (msec >= 0 && valkeyPollMillis() >= end)) {
+        } else if (res == 0 ||
+                   (msec >= 0 && valkeyPollMillis() - start >= (uint64_t)msec)) {
             errno = ETIMEDOUT;
             valkeySetErrorFromErrno(c, VALKEY_ERR_IO, NULL);
             valkeyNetClose(c);
@@ -293,10 +329,8 @@ static int valkeyContextWaitReady(valkeyContext *c, long msec) {
 
 int valkeyCheckConnectDone(valkeyContext *c, int *completed) {
     int rc = connect(c->fd, (const struct sockaddr *)c->saddr, c->addrlen);
-    if (rc == 0) {
-        *completed = 1;
-        return VALKEY_OK;
-    }
+    if (rc == 0)
+        goto connected;
     int error = errno;
     if (error == EINPROGRESS) {
         /* must check error to see if connect failed.  Get the socket error */
@@ -306,8 +340,7 @@ int valkeyCheckConnectDone(valkeyContext *c, int *completed) {
         if (fail == 0) {
             if (so_error == 0) {
                 /* Socket is connected! */
-                *completed = 1;
-                return VALKEY_OK;
+                goto connected;
             }
             /* connection error; */
             errno = so_error;
@@ -316,15 +349,35 @@ int valkeyCheckConnectDone(valkeyContext *c, int *completed) {
     }
     switch (error) {
     case EISCONN:
-        *completed = 1;
-        return VALKEY_OK;
+#ifdef __APPLE__
+    {
+        /* Since macOS 26.7 and 15.8.1 a retried connect() also answers EISCONN
+         * when the connection was refused; the refusal is left in SO_ERROR. */
+        socklen_t optlen = sizeof(error);
+        if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &optlen) == 0 &&
+            error != 0) {
+            errno = error;
+            return VALKEY_ERR;
+        }
+    }
+#endif
+        goto connected;
     case EALREADY:
     case EWOULDBLOCK:
         *completed = 0;
-        return VALKEY_OK;
+        goto done;
     default:
         return VALKEY_ERR;
     }
+
+connected:
+    *completed = 1;
+done:
+#ifdef __linux__
+    if (c->connection_type == VALKEY_CONN_TCP)
+        valkeyDrainSocketErrorQueue(c->fd);
+#endif
+    return VALKEY_OK;
 }
 
 int valkeyCheckSocketError(valkeyContext *c) {
@@ -398,8 +451,7 @@ int valkeyContextConnectTcp(valkeyContext *c, const valkeyOptions *options) {
     int port = options->endpoint.tcp.port;
     valkeyFD s;
     int rv, n;
-    char _port[6]; /* strlen("65535"); */
-    struct addrinfo hints, *servinfo, *bservinfo, *p, *b;
+    struct addrinfo *servinfo, *bservinfo, *p, *b;
     int blocking = (c->flags & VALKEY_BLOCK);
     int reuseaddr = (c->flags & VALKEY_REUSEADDR);
     int reuses = 0;
@@ -444,28 +496,17 @@ int valkeyContextConnectTcp(valkeyContext *c, const valkeyOptions *options) {
         c->tcp.source_addr = vk_strdup(source_addr);
     }
 
-    snprintf(_port, 6, "%d", port);
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
+    /* Endpoint stored. Return early if connect is deferred. */
+    if (c->flags & VALKEY_CONNECT_DEFERRED)
+        return VALKEY_OK;
 
-    /* DNS lookup. To use dual stack, set both flags to prefer both IPv4 and
-     * IPv6. By default, for historical reasons, we try IPv4 first and then we
-     * try IPv6 only if no IPv4 address was found. */
-    if (c->flags & VALKEY_PREFER_IPV6 && c->flags & VALKEY_PREFER_IPV4)
-        hints.ai_family = AF_UNSPEC;
-    else if (c->flags & VALKEY_PREFER_IPV6)
-        hints.ai_family = AF_INET6;
-    else
-        hints.ai_family = AF_INET;
-
-    rv = getaddrinfo(c->tcp.host, _port, &hints, &servinfo);
-    if (rv != 0 && hints.ai_family != AF_UNSPEC) {
-        /* Try again with the other IP version. */
-        hints.ai_family = (hints.ai_family == AF_INET) ? AF_INET6 : AF_INET;
-        rv = getaddrinfo(c->tcp.host, _port, &hints, &servinfo);
-    }
+    /* DNS lookup */
+    /* TODO: Decide if DNS + TCP connect should share a single connect_timeout
+     * budget rather than each getting the full timeout independently. */
+    rv = valkeyResolveSync(c->tcp.host, port, c->flags, timeout_msec, &servinfo);
     if (rv != 0) {
+        if (rv == EAI_MEMORY)
+            goto oom;
         valkeySetError(c, VALKEY_ERR_OTHER, gai_strerror(rv));
         return VALKEY_ERR;
     }
@@ -480,6 +521,9 @@ int valkeyContextConnectTcp(valkeyContext *c, const valkeyOptions *options) {
             goto error;
         if (c->tcp.source_addr) {
             int bound = 0;
+            struct addrinfo hints = {0};
+            hints.ai_family = p->ai_family;
+            hints.ai_socktype = p->ai_socktype;
             /* Using getaddrinfo saves us from self-determining IPv4 vs IPv6 */
             if ((rv = getaddrinfo(c->tcp.source_addr, NULL, &hints, &bservinfo)) != 0) {
                 char buf[128];
@@ -562,7 +606,7 @@ error:
     rv = VALKEY_ERR;
 end:
     if (servinfo) {
-        freeaddrinfo(servinfo);
+        valkeyFreeAddrInfo(servinfo);
     }
 
     return rv; // Need to return VALKEY_OK if alright
@@ -572,9 +616,15 @@ static int valkeyContextConnectUnix(valkeyContext *c, const valkeyOptions *optio
 #ifndef _WIN32
     const struct timeval *timeout = options->connect_timeout;
     const char *path = options->endpoint.unix_socket;
+    size_t pathlen = strlen(path);
     int blocking = (c->flags & VALKEY_BLOCK);
     struct sockaddr_un *sa;
     long timeout_msec = -1;
+
+    if (pathlen >= sizeof(sa->sun_path)) {
+        valkeySetError(c, VALKEY_ERR_OTHER, "Unix socket path too long");
+        return VALKEY_ERR;
+    }
 
     if (valkeyCreateSocket(c, AF_UNIX) < 0)
         return VALKEY_ERR;
@@ -605,13 +655,13 @@ static int valkeyContextConnectUnix(valkeyContext *c, const valkeyOptions *optio
     if (c->saddr)
         vk_free(c->saddr);
 
-    sa = (struct sockaddr_un *)(c->saddr = vk_malloc(sizeof(struct sockaddr_un)));
+    sa = (struct sockaddr_un *)(c->saddr = vk_calloc(1, sizeof(struct sockaddr_un)));
     if (sa == NULL)
         goto oom;
 
     c->addrlen = sizeof(struct sockaddr_un);
     sa->sun_family = AF_UNIX;
-    strncpy(sa->sun_path, path, sizeof(sa->sun_path) - 1);
+    memcpy(sa->sun_path, path, pathlen);
     if (connect(c->fd, (struct sockaddr *)sa, sizeof(*sa)) == -1) {
         if (errno == EINPROGRESS && !blocking) {
             /* This is ok. */
@@ -631,6 +681,7 @@ static int valkeyContextConnectUnix(valkeyContext *c, const valkeyOptions *optio
     /* We currently do not support Unix sockets for Windows. */
     /* TODO(m): https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows/ */
     errno = EPROTONOSUPPORT;
+    valkeySetError(c, VALKEY_ERR_OTHER, "Unix sockets are not supported on Windows");
     return VALKEY_ERR;
 #endif /* _WIN32 */
 oom:

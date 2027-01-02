@@ -16,6 +16,7 @@
 #endif
 #include "adapters/poll.h"
 #include "async.h"
+#include "net.h"
 #include "valkey.h"
 #include "valkey_private.h"
 
@@ -26,6 +27,11 @@
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
+#ifdef __linux__
+#include <linux/errqueue.h>
+#include <linux/net_tstamp.h>
+#include <sys/epoll.h>
+#endif
 #ifdef VALKEY_TEST_TLS
 #include "tls.h"
 #endif
@@ -186,11 +192,11 @@ void get_server_version(valkeyContext *c, int *majorptr, int *minorptr) {
     if (minorptr)
         *minorptr = minor;
 
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     return;
 
 abort:
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     fprintf(stderr, "Error:  Cannot determine server version, aborting\n");
     exit(1);
 }
@@ -201,14 +207,14 @@ static valkeyContext *select_database(valkeyContext *c) {
     /* Switch to DB 9 for testing, now that we know we can chat. */
     reply = valkeyCommand(c, "SELECT 9");
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* Make sure the DB is empty */
     reply = valkeyCommand(c, "DBSIZE");
     assert(reply != NULL);
     if (reply->type == VALKEY_REPLY_INTEGER && reply->integer == 0) {
         /* Awesome, DB 9 is empty and we can continue. */
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     } else {
         printf("Database #9 is not empty, test cannot continue\n");
         exit(1);
@@ -225,7 +231,7 @@ static void send_hello(valkeyContext *c, int version) {
     reply = valkeyCommand(c, "HELLO %d", version);
     expected = version == 3 ? VALKEY_REPLY_MAP : VALKEY_REPLY_ARRAY;
     assert(reply != NULL && reply->type == expected);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 }
 
 /* Toggle client tracking */
@@ -234,7 +240,7 @@ static void send_client_tracking(valkeyContext *c, const char *str) {
 
     reply = valkeyCommand(c, "CLIENT TRACKING %s", str);
     assert(reply != NULL && reply->type == VALKEY_REPLY_STATUS);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 }
 
 static int disconnect(valkeyContext *c, int keep_fd) {
@@ -243,10 +249,10 @@ static int disconnect(valkeyContext *c, int keep_fd) {
     /* Make sure we're on DB 9. */
     reply = valkeyCommand(c, "SELECT 9");
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     reply = valkeyCommand(c, "FLUSHDB");
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* Free the context as well, but keep the fd if requested. */
     if (keep_fd)
@@ -484,9 +490,56 @@ static void test_append_formatted_commands(struct config config) {
     assert(valkeyGetReply(c, (void *)&reply) == VALKEY_OK);
 
     vk_free(cmd);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     disconnect(c, 0);
+}
+
+static int failing_attach_calls;
+static int failingAttach(valkeyAsyncContext *ac, void *data) {
+    (void)ac;
+    (void)data;
+    failing_attach_calls++;
+    return VALKEY_ERR;
+}
+
+static void test_options_attach_fn(struct config cfg) {
+    valkeyOptions options = {0};
+    VALKEY_OPTIONS_SET_TCP(&options, cfg.tcp.host, cfg.tcp.port);
+    options.attach_fn = valkeyPollAttachAdapter;
+
+    test("A blocking connect ignores attach_fn: ");
+    valkeyContext *c = valkeyConnectWithOptions(&options);
+    assert(c);
+    valkeyReply *reply = valkeyCommand(c, "PING");
+    test_cond(c->err == 0 && c->fd != VALKEY_INVALID_FD && reply != NULL &&
+              reply->type == VALKEY_REPLY_STATUS && strcmp(reply->str, "PONG") == 0);
+    valkeyFreeReplyObject(reply);
+    valkeyFree(c);
+
+    test("A failed async connect skips attach_fn and keeps its error: ");
+    memset(&options, 0, sizeof(options));
+    VALKEY_OPTIONS_SET_UNIX(&options, "/tmp/libvalkey-no-such-socket");
+    options.attach_fn = failingAttach;
+    failing_attach_calls = 0;
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac);
+    test_cond(ac->err != 0 && failing_attach_calls == 0 &&
+              strcmp(ac->errstr, "Failed to attach event adapter") != 0);
+    valkeyAsyncFree(ac);
+
+    test("A failed deferred connect is not left deferred: ");
+    struct timeval invalid = {-1, 0};
+    memset(&options, 0, sizeof(options));
+    VALKEY_OPTIONS_SET_TCP(&options, cfg.tcp.host, cfg.tcp.port);
+    options.connect_timeout = &invalid;
+    options.attach_fn = failingAttach;
+    failing_attach_calls = 0;
+    ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac);
+    test_cond(ac->err != 0 && failing_attach_calls == 0 &&
+              !(ac->c.flags & VALKEY_CONNECT_DEFERRED));
+    valkeyAsyncFree(ac);
 }
 
 static void test_tcp_options(struct config cfg) {
@@ -521,7 +574,7 @@ static void test_unix_keepalive(struct config cfg) {
     r = valkeyCommand(c, "PING");
     test_cond(r != NULL && r->type == VALKEY_REPLY_STATUS && r->len == 4 &&
               !memcmp(r->str, "PONG", 4));
-    freeReplyObject(r);
+    valkeyFreeReplyObject(r);
 
     valkeyFree(c);
 }
@@ -571,7 +624,47 @@ static void test_reply_reader(void) {
     }
     test_cond(((valkeyReply *)reply)->type == VALKEY_REPLY_STRING &&
               !memcmp(((valkeyReply *)reply)->str, "LOLWUT", 6));
-    freeReplyObject(root);
+    valkeyFreeReplyObject(root);
+    valkeyReaderFree(reader);
+
+    test("Reader sets a default maximum nesting depth: ");
+    reader = valkeyReaderCreate();
+    test_cond(reader->maxdepth == VALKEY_READER_MAX_REPLY_DEPTH);
+    valkeyReaderFree(reader);
+
+    test("Can parse a reply at the maximum nesting depth: ");
+    reader = valkeyReaderCreate();
+    reader->fn = NULL;
+    for (i = 0; i < VALKEY_READER_MAX_REPLY_DEPTH; i++) {
+        valkeyReaderFeed(reader, (char *)"*1\r\n", 4);
+    }
+    valkeyReaderFeed(reader, (char *)"+OK\r\n", 5);
+    ret = valkeyReaderGetReply(reader, &reply);
+    test_cond(ret == VALKEY_OK && reply == (void *)VALKEY_REPLY_ARRAY);
+    valkeyReaderFree(reader);
+
+    test("Set error when nesting depth exceeds the configured maximum: ");
+    reader = valkeyReaderCreate();
+    for (i = 0; i <= VALKEY_READER_MAX_REPLY_DEPTH; i++) {
+        valkeyReaderFeed(reader, (char *)"*1\r\n", 4);
+    }
+    valkeyReaderFeed(reader, (char *)"+OK\r\n", 5);
+    ret = valkeyReaderGetReply(reader, &reply);
+    test_cond(ret == VALKEY_ERR &&
+              strcasecmp(reader->errstr, "Max nesting depth exceeded") == 0);
+    valkeyFreeReplyObject(reply);
+    valkeyReaderFree(reader);
+
+    test("Can disable the maximum nesting depth: ");
+    reader = valkeyReaderCreate();
+    reader->maxdepth = 0;
+    reader->fn = NULL;
+    for (i = 0; i <= VALKEY_READER_MAX_REPLY_DEPTH; i++) {
+        valkeyReaderFeed(reader, (char *)"*1\r\n", 4);
+    }
+    valkeyReaderFeed(reader, (char *)"+OK\r\n", 5);
+    ret = valkeyReaderGetReply(reader, &reply);
+    test_cond(ret == VALKEY_OK && reply == (void *)VALKEY_REPLY_ARRAY);
     valkeyReaderFree(reader);
 
     test("Correctly parses LLONG_MAX: ");
@@ -581,7 +674,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_INTEGER &&
               ((valkeyReply *)reply)->integer == LLONG_MAX);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error when > LLONG_MAX: ");
@@ -590,7 +683,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bad integer value") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Correctly parses LLONG_MIN: ");
@@ -600,7 +693,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_INTEGER &&
               ((valkeyReply *)reply)->integer == LLONG_MIN);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error when < LLONG_MIN: ");
@@ -609,7 +702,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bad integer value") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error when array < -1: ");
@@ -618,7 +711,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Multi-bulk length out of range") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error when bulk < -1: ");
@@ -627,7 +720,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bulk string length out of range") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can configure maximum multi-bulk elements: ");
@@ -637,7 +730,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Multi-bulk length out of range") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Multi-bulk never overflows regardless of maxelements: ");
@@ -651,7 +744,7 @@ static void test_reply_reader(void) {
     valkeyReaderFeed(reader, bad_mbulk_reply, strlen(bad_mbulk_reply));
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR && strcasecmp(reader->errstr, "Out of memory") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
 #if LLONG_MAX > SIZE_MAX
@@ -661,7 +754,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Multi-bulk length out of range") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error when bulk > SIZE_MAX: ");
@@ -670,7 +763,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bulk string length out of range") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 #endif
 
@@ -713,7 +806,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_ARRAY &&
               ((valkeyReply *)reply)->elements == 3);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     /* Regression test for issue #45 on GitHub. */
@@ -724,7 +817,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_ARRAY &&
               ((valkeyReply *)reply)->elements == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     /* RESP3 verbatim strings (GitHub issue #802) */
@@ -735,7 +828,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_VERB &&
               !memcmp(((valkeyReply *)reply)->str, "LOLWUT", 6));
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     /* RESP3 push messages (GitHub issue #815) */
@@ -750,7 +843,7 @@ static void test_reply_reader(void) {
               !memcmp(((valkeyReply *)reply)->element[0]->str, "LOLWUT", 6) &&
               ((valkeyReply *)reply)->element[1]->type == VALKEY_REPLY_INTEGER &&
               ((valkeyReply *)reply)->element[1]->integer == 42);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 doubles: ");
@@ -762,7 +855,7 @@ static void test_reply_reader(void) {
               fabs(((valkeyReply *)reply)->dval - 3.14159265358979323846) < 0.00000001 &&
               ((valkeyReply *)reply)->len == 22 &&
               strcmp(((valkeyReply *)reply)->str, "3.14159265358979323846") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error on invalid RESP3 double: ");
@@ -771,7 +864,27 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bad double value") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
+    valkeyReaderFree(reader);
+
+    test("Parses a RESP3 double that underflows as zero: ");
+    reader = valkeyReaderCreate();
+    valkeyReaderFeed(reader, ",-1e-400\r\n", 10);
+    ret = valkeyReaderGetReply(reader, &reply);
+    test_cond(ret == VALKEY_OK &&
+              ((valkeyReply *)reply)->type == VALKEY_REPLY_DOUBLE &&
+              ((valkeyReply *)reply)->dval == 0 && signbit(((valkeyReply *)reply)->dval) &&
+              strcmp(((valkeyReply *)reply)->str, "-1e-400") == 0);
+    valkeyFreeReplyObject(reply);
+    valkeyReaderFree(reader);
+
+    test("Set error on a RESP3 double that overflows: ");
+    reader = valkeyReaderCreate();
+    valkeyReaderFeed(reader, ",1e400\r\n", 8);
+    ret = valkeyReaderGetReply(reader, &reply);
+    test_cond(ret == VALKEY_ERR &&
+              strcasecmp(reader->errstr, "Bad double value") == 0);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Correctly parses RESP3 double INFINITY: ");
@@ -782,7 +895,7 @@ static void test_reply_reader(void) {
               ((valkeyReply *)reply)->type == VALKEY_REPLY_DOUBLE &&
               isinf(((valkeyReply *)reply)->dval) &&
               ((valkeyReply *)reply)->dval > 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Correctly parses RESP3 double NaN: ");
@@ -792,7 +905,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_DOUBLE &&
               isnan(((valkeyReply *)reply)->dval));
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Correctly parses RESP3 double -Nan: ");
@@ -802,7 +915,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_DOUBLE &&
               isnan(((valkeyReply *)reply)->dval));
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 nil: ");
@@ -811,7 +924,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_NIL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error on invalid RESP3 nil: ");
@@ -820,7 +933,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bad nil value") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 bool (true): ");
@@ -830,7 +943,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_BOOL &&
               ((valkeyReply *)reply)->integer);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 bool (false): ");
@@ -840,7 +953,7 @@ static void test_reply_reader(void) {
     test_cond(ret == VALKEY_OK &&
               ((valkeyReply *)reply)->type == VALKEY_REPLY_BOOL &&
               !((valkeyReply *)reply)->integer);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Set error on invalid RESP3 bool: ");
@@ -849,7 +962,7 @@ static void test_reply_reader(void) {
     ret = valkeyReaderGetReply(reader, &reply);
     test_cond(ret == VALKEY_ERR &&
               strcasecmp(reader->errstr, "Bad bool value") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 map: ");
@@ -869,7 +982,7 @@ static void test_reply_reader(void) {
               !strcmp(((valkeyReply *)reply)->element[2]->str, "second") &&
               ((valkeyReply *)reply)->element[3]->type == VALKEY_REPLY_BOOL &&
               ((valkeyReply *)reply)->element[3]->integer);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     /* RESP3 MAP/ATTR types double the element count being key-value pairs */
@@ -899,7 +1012,7 @@ static void test_reply_reader(void) {
               !strcmp(((valkeyReply *)reply)->element[2]->str, "bar") &&
               ((valkeyReply *)reply)->element[3]->type == VALKEY_REPLY_BOOL &&
               ((valkeyReply *)reply)->element[3]->integer);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 set: ");
@@ -921,7 +1034,7 @@ static void test_reply_reader(void) {
               ((valkeyReply *)reply)->element[3]->integer == 100 &&
               ((valkeyReply *)reply)->element[4]->type == VALKEY_REPLY_INTEGER &&
               ((valkeyReply *)reply)->element[4]->integer == 999);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 bignum: ");
@@ -932,7 +1045,7 @@ static void test_reply_reader(void) {
               ((valkeyReply *)reply)->type == VALKEY_REPLY_BIGNUM &&
               ((valkeyReply *)reply)->len == 43 &&
               !strcmp(((valkeyReply *)reply)->str, "3492890328409238509324850943850943825024385"));
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 
     test("Can parse RESP3 doubles in an array: ");
@@ -946,7 +1059,7 @@ static void test_reply_reader(void) {
               fabs(((valkeyReply *)reply)->element[0]->dval - 3.14159265358979323846) < 0.00000001 &&
               ((valkeyReply *)reply)->element[0]->len == 22 &&
               strcmp(((valkeyReply *)reply)->element[0]->str, "3.14159265358979323846") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeyReaderFree(reader);
 }
 
@@ -958,8 +1071,8 @@ static void test_free_null(void) {
     valkeyFree(valkeyCtx);
     test_cond(valkeyCtx == NULL);
 
-    test("Don't fail when freeReplyObject is passed a NULL value: ");
-    freeReplyObject(reply);
+    test("Don't fail when valkeyFreeReplyObject is passed a NULL value: ");
+    valkeyFreeReplyObject(reply);
     test_cond(reply == NULL);
 }
 
@@ -1104,8 +1217,171 @@ static void test_blocking_connection_errors(void) {
     c = valkeyConnectUnix((char *)"/tmp/nonexistent.sock");
     test_cond(c->err == VALKEY_ERR_IO); /* Don't care about the message... */
     valkeyFree(c);
+
+    test("Returns error when the unix_sock socket path is too long: ");
+    {
+        char long_path[256];
+        memset(long_path, 'a', sizeof(long_path) - 1);
+        long_path[sizeof(long_path) - 1] = '\0';
+        c = valkeyConnectUnix(long_path);
+        test_cond(c->err == VALKEY_ERR_OTHER &&
+                  strcmp(c->errstr, "Unix socket path too long") == 0);
+        valkeyFree(c);
+    }
 #endif
 }
+
+#ifdef __linux__
+static uint32_t wait_for_epollerr(int epoll_fd) {
+    struct epoll_event event;
+    int count;
+
+    do {
+        count = epoll_wait(epoll_fd, &event, 1, 2000);
+    } while (count == -1 && errno == EINTR);
+
+    assert(count == 1);
+    assert(event.events & EPOLLERR);
+    return event.events;
+}
+
+static void consume_timestamp_error(valkeyFD fd) {
+    union {
+        struct cmsghdr align;
+        unsigned char data[512];
+    } control;
+    struct sock_extended_err *socket_error = NULL;
+    struct msghdr message = {0};
+    struct iovec iov;
+    struct cmsghdr *cmsg;
+    char byte;
+
+    iov.iov_base = &byte;
+    iov.iov_len = sizeof(byte);
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.data;
+    message.msg_controllen = sizeof(control.data);
+
+    assert(recvmsg(fd, &message, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0);
+    assert(!(message.msg_flags & MSG_CTRUNC));
+    for (cmsg = CMSG_FIRSTHDR(&message); cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level == SOL_IP && cmsg->cmsg_type == IP_RECVERR) {
+            socket_error = (struct sock_extended_err *)CMSG_DATA(cmsg);
+            break;
+        }
+    }
+    assert(socket_error != NULL);
+    assert(socket_error->ee_origin == SO_EE_ORIGIN_TIMESTAMPING);
+}
+
+static void test_connect_error_queue(int blocking) {
+    const int timestamping = SOF_TIMESTAMPING_TX_SOFTWARE |
+                             SOF_TIMESTAMPING_SOFTWARE |
+                             SOF_TIMESTAMPING_OPT_TSONLY;
+    const char pong[] = "+PONG\r\n";
+    struct sockaddr_in address = {0};
+    struct epoll_event event = {0};
+    valkeyContext *context;
+    valkeyReply *reply = NULL;
+    socklen_t address_length = sizeof(address);
+    socklen_t option_length;
+    char byte = 'x';
+    int listener_fd;
+    int peer_fd;
+    int epoll_fd;
+    int completed = 0;
+    int option;
+    int count;
+    ssize_t result;
+
+    listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener_fd != -1);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    assert(bind(listener_fd, (struct sockaddr *)&address, sizeof(address)) == 0);
+    assert(listen(listener_fd, 1) == 0);
+    assert(getsockname(listener_fd, (struct sockaddr *)&address,
+                       &address_length) == 0);
+
+    context = blocking ? valkeyConnect("127.0.0.1", ntohs(address.sin_port)) : valkeyConnectNonBlock("127.0.0.1", ntohs(address.sin_port));
+    assert(context != NULL && context->err == 0);
+    peer_fd = accept(listener_fd, NULL, NULL);
+    assert(peer_fd != -1);
+
+    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    assert(epoll_fd != -1);
+    event.events = EPOLLIN;
+    event.data.fd = context->fd;
+    assert(epoll_ctl(epoll_fd, EPOLL_CTL_ADD, context->fd, &event) == 0);
+    if (setsockopt(context->fd, SOL_SOCKET, SO_TIMESTAMPING,
+                   &timestamping, sizeof(timestamping)) == -1) {
+        test(blocking ? "Blocking connect error queue: " : "Nonblocking connect error queue: ");
+        printf("SO_TIMESTAMPING unavailable (%s): ", strerror(errno));
+        test_skipped();
+        goto cleanup;
+    }
+
+    /* Timestamp records use the same sk_error_queue occupancy predicate as
+     * queued ICMP errors, without requiring raw sockets or a network race. */
+    assert(send(context->fd, &byte, sizeof(byte), 0) == (ssize_t)sizeof(byte));
+    assert(recv(peer_fd, &byte, sizeof(byte), 0) == (ssize_t)sizeof(byte));
+    (void)wait_for_epollerr(epoll_fd);
+    consume_timestamp_error(context->fd);
+    assert(epoll_wait(epoll_fd, &event, 1, 0) == 0);
+
+    assert(send(context->fd, &byte, sizeof(byte), 0) == (ssize_t)sizeof(byte));
+    assert(recv(peer_fd, &byte, sizeof(byte), 0) == (ssize_t)sizeof(byte));
+    (void)wait_for_epollerr(epoll_fd);
+
+    option = 0;
+    assert(setsockopt(context->fd, SOL_SOCKET, SO_TIMESTAMPING,
+                      &option, sizeof(option)) == 0);
+    option_length = sizeof(option);
+    assert(getsockopt(context->fd, IPPROTO_IP, IP_RECVERR,
+                      &option, &option_length) == 0 &&
+           option == 0);
+    option_length = sizeof(option);
+    assert(getsockopt(context->fd, SOL_SOCKET, SO_TIMESTAMPING,
+                      &option, &option_length) == 0 &&
+           option == 0);
+    option_length = sizeof(option);
+    assert(getsockopt(context->fd, SOL_SOCKET, SO_ERROR,
+                      &option, &option_length) == 0 &&
+           option == 0);
+    errno = 0;
+    result = recv(context->fd, &byte, sizeof(byte), MSG_DONTWAIT);
+    assert(result == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    assert(wait_for_epollerr(epoll_fd) & EPOLLERR);
+
+    assert(valkeyCheckConnectDone(context, &completed) == VALKEY_OK);
+    assert(completed == 1);
+    count = epoll_wait(epoll_fd, &event, 1, 0);
+    test(blocking ? "Successful blocking connect drains the error queue: " : "Successful nonblocking connect drains the error queue: ");
+    test_cond(count == 0);
+
+    assert(send(peer_fd, pong, sizeof(pong) - 1, 0) ==
+           (ssize_t)(sizeof(pong) - 1));
+    do {
+        count = epoll_wait(epoll_fd, &event, 1, 2000);
+    } while (count == -1 && errno == EINTR);
+    assert(count == 1 && (event.events & EPOLLIN));
+    assert(valkeyBufferRead(context) == VALKEY_OK);
+    assert(valkeyGetReplyFromReader(context, (void **)&reply) == VALKEY_OK);
+    test("Connection with a queued error remains usable: ");
+    test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS &&
+              strcmp(reply->str, "PONG") == 0);
+
+cleanup:
+    valkeyFreeReplyObject(reply);
+    close(epoll_fd);
+    close(peer_fd);
+    close(listener_fd);
+    valkeyFree(context);
+}
+#endif
 
 /* Test push handler */
 void push_handler(void *privdata, void *r) {
@@ -1125,7 +1401,7 @@ void push_handler(void *privdata, void *r) {
         pcounts->nil++;
     }
 
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 }
 
 /* Dummy function just to test setting a callback with valkeyOptions */
@@ -1148,15 +1424,15 @@ static void test_resp3_push_handler(valkeyContext *c) {
 
     reply = valkeyCommand(c, "GET key:0");
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("RESP3 PUSH messages are handled out of band by default: ");
     reply = valkeyCommand(c, "SET key:0 val:0");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     assert((reply = valkeyCommand(c, "GET key:0")) != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     old = valkeySetPushCallback(c, push_handler);
     test("We can set a custom RESP3 PUSH handler: ");
@@ -1164,39 +1440,39 @@ static void test_resp3_push_handler(valkeyContext *c) {
     /* We need another command because depending on the server version, the
      * notification may be delivered after the command's reply. */
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     reply = valkeyCommand(c, "PING");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS && pc.str == 1);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("We properly handle a NIL invalidation payload: ");
     reply = valkeyCommand(c, "FLUSHDB");
     assert(reply != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     reply = valkeyCommand(c, "PING");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS && pc.nil == 1);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* Unset the push callback and generate an invalidate message making
      * sure it is not handled out of band. */
     test("With no handler, PUSH replies come in-band: ");
     valkeySetPushCallback(c, NULL);
     assert((reply = valkeyCommand(c, "GET key:0")) != NULL);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     assert((reply = valkeyCommand(c, "SET key:0 invalid")) != NULL);
     /* Depending on server version, we may receive either push notification or
      * status reply. Both cases are valid. */
     if (reply->type == VALKEY_REPLY_STATUS) {
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyCommand(c, "PING");
     }
     test_cond(reply->type == VALKEY_REPLY_PUSH);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("With no PUSH handler, no replies are lost: ");
     assert(valkeyGetReply(c, (void **)&reply) == VALKEY_OK);
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* Return to the originally set PUSH handler */
     assert(old != NULL);
@@ -1291,60 +1567,60 @@ static void test_blocking_connection(struct config config) {
     reply = valkeyCommand(c, "PING");
     test_cond(reply->type == VALKEY_REPLY_STATUS &&
               strcasecmp(reply->str, "pong") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("Is a able to send commands verbatim: ");
     reply = valkeyCommand(c, "SET foo bar");
     test_cond(reply->type == VALKEY_REPLY_STATUS &&
               strcasecmp(reply->str, "ok") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("%%s String interpolation works: ");
     reply = valkeyCommand(c, "SET %s %s", "foo", "hello world");
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     reply = valkeyCommand(c, "GET foo");
     test_cond(reply->type == VALKEY_REPLY_STRING &&
               strcmp(reply->str, "hello world") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("%%b String interpolation works: ");
     reply = valkeyCommand(c, "SET %b %b", "foo", (size_t)3, "hello\x00world", (size_t)11);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     reply = valkeyCommand(c, "GET foo");
     test_cond(reply->type == VALKEY_REPLY_STRING &&
               memcmp(reply->str, "hello\x00world", 11) == 0);
 
     test("Binary reply length is correct: ");
     test_cond(reply->len == 11)
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
     test("Can parse nil replies: ");
     reply = valkeyCommand(c, "GET nokey");
     test_cond(reply->type == VALKEY_REPLY_NIL)
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
     /* test 7 */
     test("Can parse integer replies: ");
     reply = valkeyCommand(c, "INCR mycounter");
     test_cond(reply->type == VALKEY_REPLY_INTEGER && reply->integer == 1);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("Can parse multi bulk replies: ");
-    freeReplyObject(valkeyCommand(c, "LPUSH mylist foo"));
-    freeReplyObject(valkeyCommand(c, "LPUSH mylist bar"));
+    valkeyFreeReplyObject(valkeyCommand(c, "LPUSH mylist foo"));
+    valkeyFreeReplyObject(valkeyCommand(c, "LPUSH mylist bar"));
     reply = valkeyCommand(c, "LRANGE mylist 0 -1");
     test_cond(reply->type == VALKEY_REPLY_ARRAY &&
               reply->elements == 2 &&
               !memcmp(reply->element[0]->str, "bar", 3) &&
               !memcmp(reply->element[1]->str, "foo", 3));
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* m/e with multi bulk reply *before* other reply.
      * specifically test ordering of reply items to parse. */
     test("Can handle nested multi bulk replies: ");
-    freeReplyObject(valkeyCommand(c, "MULTI"));
-    freeReplyObject(valkeyCommand(c, "LRANGE mylist 0 -1"));
-    freeReplyObject(valkeyCommand(c, "PING"));
+    valkeyFreeReplyObject(valkeyCommand(c, "MULTI"));
+    valkeyFreeReplyObject(valkeyCommand(c, "LRANGE mylist 0 -1"));
+    valkeyFreeReplyObject(valkeyCommand(c, "PING"));
     reply = (valkeyCommand(c, "EXEC"));
     test_cond(reply->type == VALKEY_REPLY_ARRAY &&
               reply->elements == 2 &&
@@ -1354,14 +1630,14 @@ static void test_blocking_connection(struct config config) {
               !memcmp(reply->element[0]->element[1]->str, "foo", 3) &&
               reply->element[1]->type == VALKEY_REPLY_STATUS &&
               strcasecmp(reply->element[1]->str, "pong") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("Send command by passing argc/argv: ");
     const char *argv[3] = {"SET", "foo", "bar"};
     size_t argvlen[3] = {3, 3, 3};
     reply = valkeyCommandArgv(c, 3, argv, argvlen);
     test_cond(reply->type == VALKEY_REPLY_STATUS);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     /* Make sure passing NULL to valkeyGetReply is safe */
     test("Can pass NULL to valkeyGetReply: ");
@@ -1390,7 +1666,7 @@ static int detect_debug_sleep(valkeyContext *c) {
     }
 
     detected = reply->type == VALKEY_REPLY_STATUS;
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     return detected;
 }
@@ -1405,11 +1681,11 @@ static void test_blocking_connection_timeouts(struct config config) {
     c = do_connect(config);
     test("Successfully completes a command when the timeout is not exceeded: ");
     reply = valkeyCommand(c, "SET foo fast");
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     valkeySetTimeout(c, tv);
     reply = valkeyCommand(c, "GET foo");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STRING && memcmp(reply->str, "fast", 4) == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     disconnect(c, 0);
 
     c = do_connect(config);
@@ -1432,7 +1708,7 @@ static void test_blocking_connection_timeouts(struct config config) {
         test_cond(s > 0 && reply == NULL && c->err == VALKEY_ERR_TIMEOUT &&
                   strcmp(c->errstr, "recv timeout") == 0);
 #endif
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
         // wait for the DEBUG SLEEP to complete so that the server is unblocked for the following tests
         millisleep(1500);
@@ -1444,7 +1720,7 @@ static void test_blocking_connection_timeouts(struct config config) {
     do_reconnect(c, config);
     reply = valkeyCommand(c, "PING");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS && strcmp(reply->str, "PONG") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     test("Reconnect properly uses owned parameters: ");
     config.tcp.host = "foo";
@@ -1452,7 +1728,7 @@ static void test_blocking_connection_timeouts(struct config config) {
     do_reconnect(c, config);
     reply = valkeyCommand(c, "PING");
     test_cond(reply != NULL && reply->type == VALKEY_REPLY_STATUS && strcmp(reply->str, "PONG") == 0);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
 
     disconnect(c, 0);
 }
@@ -1474,7 +1750,7 @@ static void test_blocking_io_errors(struct config config) {
          * to know the descriptor is at EOF. */
         test_cond(strcasecmp(reply->str, "OK") == 0 &&
                   valkeyGetReply(c, &_reply) == VALKEY_ERR);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     } else {
         test_cond(reply == NULL);
     }
@@ -1571,7 +1847,7 @@ static void test_throughput(struct config config) {
 
     test("Throughput:\n");
     for (i = 0; i < 500; i++)
-        freeReplyObject(valkeyCommand(c, "LPUSH mylist foo"));
+        valkeyFreeReplyObject(valkeyCommand(c, "LPUSH mylist foo"));
 
     num = 1000;
     replies = vk_malloc_safe(sizeof(valkeyReply *) * num);
@@ -1582,7 +1858,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx PING: %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1595,7 +1871,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx LRANGE with 500 elements: %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1607,7 +1883,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx INCRBY: %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1622,7 +1898,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx PING (pipelined): %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1637,7 +1913,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx LRANGE with 500 elements (pipelined): %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1651,7 +1927,7 @@ static void test_throughput(struct config config) {
     }
     t2 = usec();
     for (i = 0; i < num; i++)
-        freeReplyObject(replies[i]);
+        valkeyFreeReplyObject(replies[i]);
     vk_free(replies);
     printf("\t(%dx INCRBY (pipelined): %.3fs)\n", num, (t2 - t1) / 1000000.0);
 
@@ -1700,7 +1976,7 @@ void publish_msg(valkeyOptions *options, const char *channel, const char *msg) {
     assert(c != NULL);
     valkeyReply *reply = valkeyCommand(c, "PUBLISH %s %s", channel, msg);
     assert(reply->type == VALKEY_REPLY_INTEGER && reply->integer == 1);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     disconnect(c, 0);
 }
 
@@ -1710,7 +1986,7 @@ void spublish_msg(valkeyOptions *options, const char *channel, const char *msg) 
     assert(c != NULL);
     valkeyReply *reply = valkeyCommand(c, "SPUBLISH %s %s", channel, msg);
     assert(reply->type == VALKEY_REPLY_INTEGER && reply->integer == 1);
-    freeReplyObject(reply);
+    valkeyFreeReplyObject(reply);
     disconnect(c, 0);
 }
 
@@ -1939,6 +2215,100 @@ void test_async_command_parsing(struct config config) {
     free(buf);
 
     valkeyAsyncFree(ac);
+}
+
+static void async_ping_cb(valkeyAsyncContext *ac, void *reply, void *privdata) {
+    int *count = (int *)privdata;
+    valkeyReply *r = reply;
+    assert(r != NULL && r->type == VALKEY_REPLY_STATUS);
+    assert(strcmp(r->str, "PONG") == 0);
+    (*count)++;
+    if (*count == 2) {
+        valkeyAsyncDisconnect(ac);
+        event_base_loopbreak(base);
+    }
+}
+
+static void test_async_connect_with_attach_in_options(struct config config) {
+    test("Async connect with adapter in options (deferred connect): ");
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 3};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyOptions options = get_server_tcp_options(config);
+    options.attach_fn = valkeyLibeventAttachAdapter;
+    options.attach_data = base;
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+
+    int count = 0;
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    event_base_dispatch(base);
+
+    event_free(timeout);
+    event_base_free(base);
+    test_cond(count == 2);
+}
+
+static void test_async_connect_with_attach_in_options_dns_fail(void) {
+    test("Async connect with adapter in options (DNS failure): ");
+    struct event_base *b = event_base_new();
+    valkeyOptions options = {0};
+    VALKEY_OPTIONS_SET_TCP(&options, "this.host.does.not.exist.invalid", 6379);
+    options.attach_fn = valkeyLibeventAttachAdapter;
+    options.attach_data = b;
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL);
+    test_cond(ac->err != 0);
+    valkeyAsyncFree(ac);
+    event_base_free(b);
+}
+
+static void test_async_connect_unix(struct config config) {
+    test("Async Unix connect: ");
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 3};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyAsyncContext *ac = valkeyAsyncConnectUnix(config.unix_sock.path);
+    assert(ac != NULL && ac->err == 0);
+    valkeyLibeventAttach(ac, base);
+
+    int count = 0;
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    event_base_dispatch(base);
+
+    event_free(timeout);
+    event_base_free(base);
+    test_cond(count == 2);
+}
+
+static void test_async_connect_unix_with_attach_in_options(struct config config) {
+    test("Async Unix connect with adapter in options: ");
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 3};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyOptions options = {0};
+    VALKEY_OPTIONS_SET_UNIX(&options, config.unix_sock.path);
+    options.attach_fn = valkeyLibeventAttachAdapter;
+    options.attach_data = base;
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+
+    int count = 0;
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    valkeyAsyncCommand(ac, async_ping_cb, &count, "PING");
+    event_base_dispatch(base);
+
+    event_free(timeout);
+    event_base_free(base);
+    test_cond(count == 2);
 }
 
 static void test_pubsub_handling(struct config config) {
@@ -2198,12 +2568,164 @@ void subscribe_with_timeout_cb(valkeyAsyncContext *ac, void *r, void *privdata) 
         state->checkpoint++;
 
         /* Send a command that will trigger a timeout */
-        valkeyAsyncCommand(ac, null_cb, state, "DEBUG SLEEP 3");
+        valkeyAsyncCommand(ac, null_cb, state, "DEBUG SLEEP 5");
         valkeyAsyncCommand(ac, null_cb, state, "LPUSH mylist foo");
     } else {
         printf("Unexpected pubsub command: %s\n", reply->element[0]->str);
         exit(1);
     }
+}
+
+static void async_ping_pong_cb(valkeyAsyncContext *ac, void *reply, void *privdata) {
+    int *count = (int *)privdata;
+    valkeyReply *r = reply;
+    assert(r != NULL && r->type == VALKEY_REPLY_STATUS);
+    assert(strcmp(r->str, "PONG") == 0);
+    (*count)++;
+    if (*count == 3) {
+        valkeyAsyncDisconnect(ac);
+        event_base_loopbreak(base);
+    }
+}
+
+static void test_command_timeout_not_fired_on_reply(struct config config) {
+    test("Command timeout does not fire when server responds: ");
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 10};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyOptions options = get_server_tcp_options(config);
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+    valkeyLibeventAttach(ac, base);
+
+    struct timeval command_timeout = {.tv_sec = 1};
+    valkeyAsyncSetTimeout(ac, command_timeout);
+
+    /* Send multiple commands, server will reply to all of them quickly. */
+    int count = 0;
+    valkeyAsyncCommand(ac, async_ping_pong_cb, &count, "PING");
+    valkeyAsyncCommand(ac, async_ping_pong_cb, &count, "PING");
+    valkeyAsyncCommand(ac, async_ping_pong_cb, &count, "PING");
+
+    event_base_dispatch(base);
+    event_free(timeout);
+    event_base_free(base);
+
+    /* All 3 replies received, no timeout. */
+    test_cond(count == 3);
+}
+
+static int clear_timeout_disconnects;
+
+static void clear_timeout_disconnect_cb(const valkeyAsyncContext *ac, int status) {
+    (void)status;
+    struct timeval tv = {0};
+    assert(valkeyAsyncSetTimeout((valkeyAsyncContext *)ac, tv) == VALKEY_OK);
+    clear_timeout_disconnects++;
+    event_base_loopbreak(base);
+}
+
+static void disconnect_on_reply_cb(valkeyAsyncContext *ac, void *reply, void *privdata) {
+    (void)reply;
+    (void)privdata;
+    valkeyAsyncDisconnect(ac);
+}
+
+static void test_clear_command_timeout_in_disconnect_callback(struct config config) {
+    test("Command timeout can be cleared in the disconnect callback: ");
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 10};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyOptions options = get_server_tcp_options(config);
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+    valkeyLibeventAttach(ac, base);
+    valkeyAsyncSetDisconnectCallback(ac, clear_timeout_disconnect_cb);
+
+    /* The command arms the command timer, which is still set at disconnect. */
+    struct timeval command_timeout = {.tv_sec = 5};
+    valkeyAsyncSetTimeout(ac, command_timeout);
+    valkeyAsyncCommand(ac, disconnect_on_reply_cb, NULL, "PING");
+
+    event_base_dispatch(base);
+    event_free(timeout);
+    event_base_free(base);
+
+    test_cond(clear_timeout_disconnects == 1);
+}
+
+struct continuous_write_state {
+    valkeyAsyncContext *ac;
+    struct event *write_ev;
+    int timed_out;
+};
+
+static void write_timer_cb(evutil_socket_t fd, short event, void *arg) {
+    (void)fd;
+    (void)event;
+    struct continuous_write_state *state = arg;
+    /* Send a command every tick, previously this would reset the timeout. */
+    valkeyAsyncCommand(state->ac, NULL, NULL, "PING");
+}
+
+static void continuous_timeout_cb(valkeyAsyncContext *ac, void *reply, void *privdata) {
+    (void)ac;
+    struct continuous_write_state *state = privdata;
+    if (reply == NULL) {
+        state->timed_out = 1;
+        event_del(state->write_ev);
+        event_base_loopbreak(base);
+    }
+}
+
+static void test_command_timeout_with_continuous_writes(struct config config) {
+    test("Command timeout fires despite continuous writes: ");
+
+    /* This test requires DEBUG SLEEP which may not be available. */
+    valkeyContext *c = valkeyConnect(config.tcp.host, config.tcp.port);
+    assert(c != NULL);
+    if (!detect_debug_sleep(c)) {
+        valkeyFree(c);
+        test_skipped();
+        return;
+    }
+    valkeyFree(c);
+
+    base = event_base_new();
+    struct event *timeout = evtimer_new(base, timeout_cb, NULL);
+    struct timeval timeout_tv = {.tv_sec = 10};
+    evtimer_add(timeout, &timeout_tv);
+
+    valkeyOptions options = get_server_tcp_options(config);
+    valkeyAsyncContext *ac = valkeyAsyncConnectWithOptions(&options);
+    assert(ac != NULL && ac->err == 0);
+    valkeyLibeventAttach(ac, base);
+
+    struct timeval command_timeout = {.tv_sec = 1};
+    valkeyAsyncSetTimeout(ac, command_timeout);
+
+    /* DEBUG SLEEP blocks the server for 3s. Our timeout is 1s. */
+    valkeyAsyncCommand(ac, NULL, NULL, "DEBUG SLEEP 3");
+
+    struct continuous_write_state state = {.ac = ac, .timed_out = 0};
+
+    /* Write a command every 200ms, this used to reset the timer each time. */
+    state.write_ev = event_new(base, -1, EV_PERSIST, write_timer_cb, &state);
+    struct timeval write_interval = {.tv_sec = 0, .tv_usec = 200000};
+    event_add(state.write_ev, &write_interval);
+
+    valkeyAsyncCommand(ac, continuous_timeout_cb, &state, "PING");
+
+    event_base_dispatch(base);
+    event_free(state.write_ev);
+    event_free(timeout);
+    event_base_free(base);
+
+    test_cond(state.timed_out == 1);
 }
 
 static void test_command_timeout_during_pubsub(struct config config) {
@@ -2365,7 +2887,7 @@ void monitor_cb(valkeyAsyncContext *ac, void *r, void *privdata) {
         assert(c != NULL);
         valkeyReply *reply = valkeyCommand(c, "SET first 1");
         assert(reply->type == VALKEY_REPLY_STATUS);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         valkeyFree(c);
     } else if (state->checkpoint == 2) {
         /* Response for monitored command 'SET first 1' */
@@ -2374,7 +2896,7 @@ void monitor_cb(valkeyAsyncContext *ac, void *r, void *privdata) {
         assert(c != NULL);
         valkeyReply *reply = valkeyCommand(c, "SET second 2");
         assert(reply->type == VALKEY_REPLY_STATUS);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         valkeyFree(c);
     } else if (state->checkpoint == 3) {
         /* Response for monitored command 'SET second 2' */
@@ -2606,6 +3128,30 @@ static void test_async_polling(struct config config) {
         assert(astest.ac == NULL);
         test_cond(astest.connect_status == VALKEY_ERR);
         config = defaultconfig;
+
+        /* The callbacks are registered before the adapter is attached. */
+        test("Async connect timeout with callbacks and adapter in options: ");
+        memset(&astest, 0, sizeof(astest));
+        astest.testno = ASTEST_CONN_TIMEOUT;
+        astest.connect_status = astest.disconnect_status = -2;
+        struct timeval tv = {0, 100000};
+        valkeyOptions options = {0};
+        VALKEY_OPTIONS_SET_TCP(&options, "192.168.254.254", config.tcp.port); /* blackhole ip */
+        options.connect_timeout = &tv;
+        options.async_connect_callback = connectCallback;
+        options.async_disconnect_callback = disconnectCallback;
+        options.attach_fn = valkeyPollAttachAdapter;
+        c = valkeyAsyncConnectWithOptions(&options);
+        assert(c && c->err == 0);
+        astest.ac = c;
+        c->data = &astest;
+        c->dataCleanup = asCleanup;
+        for (int i = 0; i < 30 && astest.connected == 0; i++)
+            valkeyPollTick(c, 0.1);
+        test_cond(astest.connected == -1 && astest.connect_status == VALKEY_ERR &&
+                  astest.ac == NULL);
+        if (astest.ac != NULL)
+            valkeyAsyncFree(c);
     }
 
     /* Test a ping/pong after connection */
@@ -2675,6 +3221,70 @@ static void sharded_pubsub_test(struct config cfg) {
     }
 }
 #endif /* VALKEY_TEST_ASYNC */
+
+#ifdef VALKEY_TEST_TLS
+/* Test that a TLS handshake to a server that never answers times out using
+ * connect_timeout rather than hanging indefinitely. */
+static void test_tls_handshake_timeout(struct config config) {
+    (void)config;
+    test("TLS handshake to a silent server times out with connect_timeout: ");
+#ifndef _WIN32
+    /* Abort the test after 5 seconds. */
+    unsigned int old_alarm = alarm(5);
+
+    /* The kernel completes the TCP connect, but nothing reads or answers. */
+    struct sockaddr_in sa = {0};
+    socklen_t salen = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener != -1);
+    assert(bind(listener, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(listener, 1) == 0);
+    assert(getsockname(listener, (struct sockaddr *)&sa, &salen) == 0);
+
+    struct timeval tv = {0, 100000}; /* 100ms */
+    valkeyOptions opt = {0};
+    VALKEY_OPTIONS_SET_TCP(&opt, "127.0.0.1", ntohs(sa.sin_port));
+    opt.connect_timeout = &tv;
+    /* No command timeout set. */
+
+    valkeyContext *c = valkeyConnectWithOptions(&opt);
+    assert(c != NULL && c->err == 0);
+
+    int rc = valkeyInitiateTLSWithContext(c, _tls_ctx);
+    test_cond(rc == VALKEY_ERR && c->err == VALKEY_ERR_IO &&
+              strcmp(c->errstr, "SSL_connect failed: Resource temporarily unavailable") == 0);
+    valkeyFree(c);
+    close(listener);
+
+    alarm(old_alarm); /* Reset any alarm. */
+#else
+    test_skipped();
+#endif
+}
+
+/* A failed connect's error survives valkeyInitiateTLSWithContext(). */
+static void test_tls_init_after_failed_connect(struct config config) {
+    (void)config;
+    test("TLS init after a failed connect keeps the connect error: ");
+
+    struct timeval tv = {0, 100000};
+    valkeyOptions opt = {0};
+    VALKEY_OPTIONS_SET_TCP(&opt, "192.168.254.254", 6379); /* blackhole ip */
+    opt.connect_timeout = &tv;
+
+    valkeyContext *c = valkeyConnectWithOptions(&opt);
+    assert(c != NULL);
+    int err = c->err;
+    char errstr[sizeof(c->errstr)];
+    memcpy(errstr, c->errstr, sizeof(errstr));
+
+    int rc = valkeyInitiateTLSWithContext(c, _tls_ctx);
+    test_cond(err != 0 && rc == VALKEY_ERR && c->err == err && strcmp(c->errstr, errstr) == 0);
+    valkeyFree(c);
+}
+#endif /* VALKEY_TEST_TLS */
 
 int main(int argc, char **argv) {
     struct config cfg = {
@@ -2785,6 +3395,10 @@ int main(int argc, char **argv) {
     test_reply_reader();
     test_blocking_connection_errors();
     test_free_null();
+#ifdef __linux__
+    test_connect_error_queue(0);
+    test_connect_error_queue(1);
+#endif
 
     printf("\nTesting against TCP connection (%s:%d):\n", cfg.tcp.host, cfg.tcp.port);
     cfg.type = CONN_TCP;
@@ -2794,6 +3408,7 @@ int main(int argc, char **argv) {
     test_invalid_timeout_errors(cfg);
     test_append_formatted_commands(cfg);
     test_tcp_options(cfg);
+    test_options_attach_fn(cfg);
     if (throughput)
         test_throughput(cfg);
 
@@ -2840,6 +3455,8 @@ int main(int argc, char **argv) {
         test_blocking_io_errors(cfg);
         test_invalid_timeout_errors(cfg);
         test_append_formatted_commands(cfg);
+        test_tls_handshake_timeout(cfg);
+        test_tls_init_after_failed_connect(cfg);
         if (throughput)
             test_throughput(cfg);
 
@@ -2875,6 +3492,8 @@ int main(int argc, char **argv) {
     disconnect(c, 0);
 
     test_async_command_parsing(cfg);
+    test_async_connect_with_attach_in_options(cfg);
+    test_async_connect_with_attach_in_options_dns_fail();
     test_pubsub_handling(cfg);
     test_pubsub_multiple_channels(cfg);
     test_monitor(cfg);
@@ -2882,6 +3501,9 @@ int main(int argc, char **argv) {
         test_pubsub_handling_resp3(cfg);
         test_command_timeout_during_pubsub(cfg);
     }
+    test_command_timeout_not_fired_on_reply(cfg);
+    test_clear_command_timeout_in_disconnect_callback(cfg);
+    test_command_timeout_with_continuous_writes(cfg);
 
     if (enable_cluster_tests) {
         sharded_pubsub_test(cfg);
@@ -2903,6 +3525,13 @@ int main(int argc, char **argv) {
         test_command_timeout_during_pubsub(cfg);
     }
 #endif /* IPPROTO_MPTCP */
+
+    if (test_unix_socket) {
+        printf("\nTesting asynchronous API against Unix socket (%s):\n", cfg.unix_sock.path);
+        cfg.type = CONN_UNIX;
+        test_async_connect_unix(cfg);
+        test_async_connect_unix_with_attach_in_options(cfg);
+    }
 
 #endif /* VALKEY_TEST_ASYNC */
 

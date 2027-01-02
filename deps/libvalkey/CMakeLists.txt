@@ -13,6 +13,13 @@ getDefinedVersion(VERSION_PATCH)
 set(VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
 message("Detected libvalkey version: ${VERSION}")
 
+# Before 1.0 a minor release may break the ABI, so it is part of the SONAME.
+if(VERSION_MAJOR EQUAL 0)
+  set(SOVERSION "${VERSION_MAJOR}.${VERSION_MINOR}")
+else()
+  set(SOVERSION "${VERSION_MAJOR}")
+endif()
+
 project(libvalkey LANGUAGES "C" VERSION "${VERSION}")
 INCLUDE(GNUInstallDirs)
 
@@ -24,6 +31,8 @@ OPTION(ENABLE_EXAMPLES "Enable building valkey examples" OFF)
 option(ENABLE_IPV6_TESTS "Enable IPv6 tests requiring special prerequisites" OFF)
 OPTION(ENABLE_RDMA "Build valkey_rdma for RDMA support" OFF)
 OPTION(ENABLE_DLOPEN_RDMA "Build valkey_rdma with dynamic loading" OFF)
+OPTION(ENABLE_CARES "Build with c-ares for non-blocking DNS" OFF)
+OPTION(DISABLE_FFC_IMPL "Disable bundled ffc implementation (use external)" OFF)
 
 # Libvalkey requires C99 (-std=c99)
 SET(CMAKE_C_STANDARD 99)
@@ -47,9 +56,11 @@ set(valkey_sources
     src/conn.c
     src/crc16.c
     src/dict.c
+    src/dns.c
     src/net.c
     src/read.c
     src/sockcompat.c
+    src/timer.c
     src/valkey.c
     src/vkutil.c)
 
@@ -66,7 +77,7 @@ ADD_LIBRARY(valkey::valkey ALIAS valkey)
 set_target_properties(valkey PROPERTIES
   C_VISIBILITY_PRESET hidden
   WINDOWS_EXPORT_ALL_SYMBOLS TRUE
-  SOVERSION "${VERSION_MAJOR}"
+  SOVERSION "${SOVERSION}"
   VERSION "${VERSION}")
 
 if(MSVC)
@@ -91,12 +102,45 @@ if(ENABLE_THREADS)
     list(APPEND valkey_compile_definitions VALKEY_USE_THREADS)
 endif()
 
+if(DISABLE_FFC_IMPL)
+    list(APPEND valkey_compile_definitions DISABLE_FFC_IMPL)
+endif()
+
+set(VALKEY_CARES_PKGCONFIG OFF)
+set(VALKEY_PC_REQUIRES_PRIVATE "")
+set(VALKEY_PC_LIBS_PRIVATE "")
+if(ENABLE_CARES AND NOT WIN32)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(valkey_CARES IMPORTED_TARGET libcares)
+    endif()
+    if(valkey_CARES_FOUND)
+        list(APPEND valkey_link_libraries PkgConfig::valkey_CARES)
+        set(VALKEY_CARES_PKGCONFIG ON)
+        set(VALKEY_PC_REQUIRES_PRIVATE "libcares")
+    else()
+        find_library(CARES_LIBRARY NAMES cares)
+        find_path(CARES_INCLUDE_DIR ares.h)
+        if(CARES_LIBRARY AND CARES_INCLUDE_DIR)
+            list(APPEND valkey_link_libraries ${CARES_LIBRARY})
+            include_directories(${CARES_INCLUDE_DIR})
+            set(VALKEY_PC_LIBS_PRIVATE "-lcares")
+        else()
+            message(FATAL_ERROR "c-ares not found. Install libcares or disable ENABLE_CARES.")
+        endif()
+    endif()
+endif()
+
 if(valkey_link_libraries)
     target_link_libraries(valkey PUBLIC ${valkey_link_libraries})
 endif()
 
 if(valkey_compile_definitions)
     target_compile_definitions(valkey PRIVATE ${valkey_compile_definitions})
+endif()
+
+if(ENABLE_CARES AND NOT WIN32)
+    target_compile_definitions(valkey PRIVATE VALKEY_USE_CARES)
 endif()
 
 TARGET_INCLUDE_DIRECTORIES(valkey
@@ -176,8 +220,15 @@ else()
 endif()
 SET(INCLUDE_INSTALL_DIR include)
 include(CMakePackageConfigHelpers)
+# Before 1.0 a minor release may break the ABI, so find_package() only accepts the same minor.
+# SameMinorVersion needs CMake 3.11; older versions fall back to SameMajorVersion.
+if(VERSION_MAJOR EQUAL 0 AND NOT CMAKE_VERSION VERSION_LESS 3.11)
+  set(PACKAGE_COMPATIBILITY SameMinorVersion)
+else()
+  set(PACKAGE_COMPATIBILITY SameMajorVersion)
+endif()
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/valkey-config-version.cmake"
-                                 COMPATIBILITY SameMajorVersion)
+                                 COMPATIBILITY ${PACKAGE_COMPATIBILITY})
 configure_package_config_file(valkey-config.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/valkey-config.cmake
                               INSTALL_DESTINATION ${CMAKE_CONF_INSTALL_DIR}
                               PATH_VARS INCLUDE_INSTALL_DIR)
@@ -214,7 +265,7 @@ IF(ENABLE_TLS)
     set_target_properties(valkey_tls PROPERTIES
       C_VISIBILITY_PRESET hidden
       WINDOWS_EXPORT_ALL_SYMBOLS TRUE
-      SOVERSION "${VERSION_MAJOR}"
+      SOVERSION "${SOVERSION}"
       VERSION "${VERSION}")
     if(MSVC)
       # Produce object files that contain debug info.
@@ -270,14 +321,16 @@ if(ENABLE_RDMA)
     add_library(valkey_rdma ${valkey_rdma_sources})
     add_library(valkey::valkey_rdma ALIAS valkey_rdma)
     
+    target_link_libraries(valkey_rdma PRIVATE valkey::valkey)
     if (ENABLE_DLOPEN_RDMA)
         message(STATUS "libvalkey: Building RDMA with dynamic loading (dlopen)")
         target_compile_definitions(valkey_rdma PRIVATE DLOPEN_RDMA)
+        target_link_libraries(valkey_rdma PRIVATE ${CMAKE_DL_LIBS})
     else()
         message(STATUS "libvalkey: Building RDMA with static/hard linking")
         find_library(RDMACM_LIBRARIES rdmacm REQUIRED)
         find_library(IBVERBS_LIBRARIES ibverbs REQUIRED)
-        target_link_libraries(valkey_rdma LINK_PRIVATE ${RDMACM_LIBRARIES} ${IBVERBS_LIBRARIES})
+        target_link_libraries(valkey_rdma PRIVATE ${RDMACM_LIBRARIES} ${IBVERBS_LIBRARIES})
     endif()
 
     target_include_directories(valkey_rdma
@@ -290,7 +343,7 @@ if(ENABLE_RDMA)
     set_target_properties(valkey_rdma PROPERTIES
       C_VISIBILITY_PRESET hidden
       WINDOWS_EXPORT_ALL_SYMBOLS TRUE
-      SOVERSION "${VERSION_MAJOR}"
+      SOVERSION "${SOVERSION}"
       VERSION "${VERSION}")
     configure_file(valkey_rdma.pc.in valkey_rdma.pc @ONLY)
 
@@ -337,6 +390,9 @@ if(NOT DISABLE_TESTS)
 
   if(valkey_compile_definitions)
     target_compile_definitions(valkey_unittest PRIVATE ${valkey_compile_definitions})
+  endif()
+  if(ENABLE_CARES AND NOT WIN32)
+    target_compile_definitions(valkey_unittest PRIVATE VALKEY_USE_CARES)
   endif()
   if(valkey_link_libraries)
     target_link_libraries(valkey_unittest PUBLIC ${valkey_link_libraries})

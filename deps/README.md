@@ -48,6 +48,10 @@ Libvalkey
 
 Libvalkey is used by Sentinel, `valkey-cli` and `valkey-benchmark`.
 The library is built without its own version of the sds and dict type and uses the Valkey provided variant instead.
+It is also built with `LIBVALKEY_DISABLE_FFC_IMPL=1` (`DISABLE_FFC_IMPL` in CMake), so libvalkey does not
+compile its own copy of the `ffc` float parser. The symbols come from `src/valkey_strtod.c`, which valkey-server,
+valkey-cli and valkey-benchmark already link. Any new binary linking `libvalkey.a` needs it too.
+`deps/libvalkey/src/ffc.h` and `deps/fast_float/ffc.h` must be kept at the same version.
 
 1. `git subtree pull --prefix deps/libvalkey https://github.com/valkey-io/libvalkey.git <version-tag> --squash`<br>
 This should hopefully merge the local changes into the new version.
@@ -123,6 +127,10 @@ conversion without requiring a C++ compiler.
 To upgrade the library,
 1. Download the latest ffc.h from https://github.com/kolemannix/ffc.h/releases
 2. Copy ffc.h to "deps/fast_float/".
+3. libvalkey also uses ffc, but since we build it without its own ffc implementation it only uses its own copy
+   (`deps/libvalkey/src/ffc.h`) for declarations and links the implementation from `src/valkey_strtod.c`.
+   Check that both copies have the same version (`FFC_VERSION_*`). If libvalkey's copy is older, verify that the
+   build and tests still pass, and submit the new ffc.h to the libvalkey project so the next subtree update brings it in.
 
 gtest-parallel
 ---

@@ -3478,10 +3478,12 @@ start_server {tags {"scripting external:skip"} overrides {lua-enable-insecure-ap
         assert_equal "\"$s\"" [r eval {
             local s = string.rep("w", 500)
             cjson.encode_keep_buffer(true)
-            local old_depth = cjson.encode_max_depth(2)
-            local ok_type = pcall(cjson.encode, function() end)
-            local ok_depth = pcall(cjson.encode, {{{1}}})
-            assert(not ok_type and not ok_depth)
+            local old_depth = cjson.encode_max_depth()
+            cjson.encode_max_depth(2)
+            local ok_type, err_type = pcall(function() return cjson.encode(function() end) end)
+            local ok_depth, err_depth = pcall(function() return cjson.encode({{{1}}}) end)
+            assert(not ok_type and string.find(tostring(err_type), "user_script:", 1, true) and string.find(tostring(err_type), "Cannot serialise function:", 1, true))
+            assert(not ok_depth and string.find(tostring(err_depth), "user_script:", 1, true) and string.find(tostring(err_depth), "Cannot serialise, excessive nesting", 1, true))
             local done, ran = false, false
             collectgarbage("collect")
             local b = newproxy(true)

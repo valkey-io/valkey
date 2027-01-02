@@ -460,8 +460,13 @@ static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *js
 {
     (void)cfg;
     (void)json;
-    luaL_error(l, "Cannot serialise %s: %s",
-                  lua_typename(l, lua_type(l, lindex)), reason);
+    /* Capture type name before luaL_where() pushes onto the stack (lindex may be negative). */
+    const char *type_name = lua_typename(l, lua_type(l, lindex));
+    /* Level 1 is json_encode() (C wrapper); level 2 is the Lua caller. */
+    luaL_where(l, 2);
+    lua_pushfstring(l, "Cannot serialise %s: %s", type_name, reason);
+    lua_concat(l, 2);
+    lua_error(l);
 }
 
 /* json_append_string args:
@@ -557,8 +562,12 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
         return;
 
     (void)json;
-    luaL_error(l, "Cannot serialise, excessive nesting (%d)",
-               current_depth);
+    /* Level 1 is json_encode() (C wrapper); level 2 is the Lua caller. */
+    luaL_where(l, 2);
+    lua_pushfstring(l, "Cannot serialise, excessive nesting (%d)",
+                    current_depth);
+    lua_concat(l, 2);
+    lua_error(l);
 }
 
 static void json_append_data(lua_State *l, json_config_t *cfg,

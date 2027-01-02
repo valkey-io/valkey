@@ -1152,6 +1152,14 @@ start_server {tags {"acl external:skip"}} {
         # name the first denied dbid (here DB 2 is the offending one).
         assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 2 DB 1]
         assert_match "*has no permissions to access database 2*" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 1 DB 2]
+
+        assert_match "*has no permissions to access all databases" [r ACL DRYRUN db-dryrun FLUSHALL]
+
+        # Without a denied dbid argument, the error names the current db.
+        r select 2
+        test_defer {r select 0}
+        assert_equal "User db-dryrun has no permissions to access database 2" [r ACL DRYRUN db-dryrun GET key]
+        assert_equal "User db-dryrun has no permissions to access database 2" [r ACL DRYRUN db-dryrun COPY key1 key2 DB 1]
     }
 
     test {Test db= with maximum database ID} {

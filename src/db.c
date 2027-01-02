@@ -288,7 +288,9 @@ int getCachedKeySlot(sds key) {
 
 /* This is a special version of dbAdd() that is used only when loading
  * keys from the RDB file: the key is passed as an SDS string that is
- * copied by the function and freed by the caller.
+ * copied by the function and freed by the caller. 'dict_index' is the key's
+ * index, see getKVStoreIndexForKey(). 'expire' is EXPIRY_NONE if the key has no
+ * expire time.
  *
  * Moreover this function will not abort if the key is already busy, to
  * give more control to the caller, nor will signal the key as ready
@@ -296,21 +298,24 @@ int getCachedKeySlot(sds key) {
  *
  * The function returns 1 if the key was added to the database; otherwise, 0 is returned.
  */
-int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
-    int dict_index = getKVStoreIndexForKey(key);
+int dbAddRDBLoad(serverDb *db, int dict_index, sds key, robj **valref, long long expire) {
+    /* Do this before the lookup. It gives a prefetched bucket time to arrive. */
+    robj *val = objectSetKeyAndExpire(*valref, key, expire);
+    *valref = val;
+
     hashtablePosition pos;
     if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
         return 0;
     }
-    robj *val = *valref;
-    val = objectSetKeyAndExpire(val, key, -1);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
+    if (expire != EXPIRY_NONE) {
+        bool added = kvstoreHashtableAdd(db->expires, dict_index, val);
+        serverAssert(added);
+    }
 
     /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */
     dbTrackKeyWithVolatileItems(db, val);
-
-    *valref = val;
     return 1;
 }
 

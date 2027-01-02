@@ -2246,6 +2246,26 @@ start_server_and_kill_it [list dir $old_update_path rdb-version-check relaxed] {
 }
 
 start_server {overrides {save ""}} {
+    test "DEBUG RELOAD MERGE with a duplicated key in the RDB keeps the last one" {
+        r set s existing
+        r set t existing
+        # Key k twice, first with an expire time in the year 2100 and then
+        # without, and key s with that expire time. Header of this version,
+        # SELECTDB 9, EOF, and no checksum.
+        set expire [binary format w 4102444800000]
+        set body "\xFC$expire\x00\x01k\x03old\xFC$expire\x00\x01s\x01x\x00\x01k\x03new"
+        set fd [open [file join [lindex [r config get dir] 1] dump.rdb] wb]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd "[string range $data 0 8]\xFE\x09$body\xFF[string repeat \x00 8]"
+        close $fd
+        r debug reload nosave noflush merge
+        assert_equal {new x existing} [r mget k s t]
+        assert_equal {-1 4102444800000} [list [r pexpiretime k] [r pexpiretime s]]
+        assert_match "*keys=3,expires=1,*" [r info keyspace]
+    } {} {needs:debug}
+}
+
+start_server {overrides {save ""}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]

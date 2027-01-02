@@ -909,6 +909,11 @@ bool kvstoreHashtableAdd(kvstore *kvs, int didx, void *entry) {
     return ret;
 }
 
+void kvstoreHashtablePrefetchBucket(kvstore *kvs, int didx, const void *key) {
+    hashtable *ht = kvstoreGetHashtable(kvs, didx);
+    if (ht) hashtablePrefetchBucket(ht, key);
+}
+
 bool kvstoreHashtableFindPositionForInsert(kvstore *kvs, int didx, void *key, hashtablePosition *position, void **existing) {
     hashtable *ht = createHashtableIfNeeded(kvs, didx);
     return hashtableFindPositionForInsert(ht, key, position, existing);

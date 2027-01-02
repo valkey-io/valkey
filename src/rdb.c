@@ -4178,6 +4178,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
+        /* Let the CPU fetch the hashtable buckets while the value is read. */
+        int dict_index = getKVStoreIndexForKey(key);
+        kvstoreHashtablePrefetchBucket(db->keys, dict_index, key);
+        if (expiretime != -1) kvstoreHashtablePrefetchBucket(db->expires, dict_index, key);
         /* Read value */
         val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, now);
 
@@ -4238,7 +4242,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             initStaticStringObject(keyobj, key);
 
             /* Add the new object in the hash table */
-            int added = dbAddRDBLoad(db, key, &val);
+            int added = dbAddRDBLoad(db, dict_index, key, &val, expiretime);
             server.rdb_last_load_keys_loaded++;
             if (!added) {
                 if (rdbflags & RDBFLAGS_ALLOW_DUP) {
@@ -4246,7 +4250,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                      * When it's set we allow new keys to replace the current
                      * keys with the same name. */
                     dbSyncDelete(db, &keyobj);
-                    added = dbAddRDBLoad(db, key, &val);
+                    added = dbAddRDBLoad(db, dict_index, key, &val, expiretime);
                     serverAssert(added);
                 } else {
                     if (server.hide_user_data_from_log) {
@@ -4256,11 +4260,6 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                     }
                     serverPanic("Duplicated key found in RDB file");
                 }
-            }
-
-            /* Set the expire time if needed */
-            if (expiretime != -1) {
-                val = setExpire(NULL, db, &keyobj, expiretime);
             }
 
             /* Set usage information (for eviction). */

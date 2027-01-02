@@ -86,6 +86,7 @@ unsigned long kvstoreHashtableDefragTables(kvstore *kvs, unsigned long cursor, v
 bool kvstoreHashtableFind(kvstore *kvs, int didx, void *key, void **found);
 void **kvstoreHashtableFindRef(kvstore *kvs, int didx, const void *key);
 bool kvstoreHashtableAdd(kvstore *kvs, int didx, void *entry);
+void kvstoreHashtablePrefetchBucket(kvstore *kvs, int didx, const void *key);
 
 bool kvstoreHashtableFindPositionForInsert(kvstore *kvs, int didx, void *key, hashtablePosition *position, void **existing);
 void kvstoreHashtableInsertAtPosition(kvstore *kvs, int didx, void *entry, void *position);

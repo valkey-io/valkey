@@ -609,6 +609,25 @@ static void scanfn(void *privdata, void *entry) {
     data->count++;
 }
 
+TEST_F(HashtableTest, prefetch_bucket) {
+    /* Enough entries to get past the size where small tables are skipped. */
+    const long count = 100000;
+    long prefetched_while_rehashing = 0;
+
+    /* A set of longs, i.e. pointer-sized values. */
+    hashtableType type = {};
+    hashtable *ht = hashtableCreate(&type);
+
+    for (long j = 0; j < count; j++) {
+        if (hashtableIsRehashing(ht)) prefetched_while_rehashing++;
+        hashtablePrefetchBucket(ht, (void *)j);
+        ASSERT_TRUE(hashtableAdd(ht, (void *)j));
+    }
+    ASSERT_EQ(hashtableSize(ht), (size_t)count);
+    ASSERT_GT(prefetched_while_rehashing, 0);
+    hashtableRelease(ht);
+}
+
 TEST_F(HashtableTest, scan) {
     long num_entries = large_memory ? 1000000 : 200000;
     int num_rounds = accurate ? 20 : 5;

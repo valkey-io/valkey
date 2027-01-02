@@ -2517,7 +2517,7 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
             if (spec->fk.keynum.keynumidx >= argc - first) goto invalid_spec;
 
             sds keynum_str = objectGetVal(argv[first + spec->fk.keynum.keynumidx]);
-            if (!string2ll(keynum_str, sdslen(keynum_str), &numkeys) || numkeys < 0) {
+            if (!string2ll(keynum_str, sdslen(keynum_str), &numkeys) || numkeys < 0 || numkeys > argc) {
                 /* Unable to parse the numkeys argument or it was invalid */
                 goto invalid_spec;
             }

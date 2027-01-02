@@ -624,6 +624,22 @@ start_server {tags {"acl external:skip"}} {
         assert_match {*has no permissions to access the 'nothing' key*} [r ACL DRYRUN command-test ZINTERCARD 2 nothing read]
     }
 
+    test {Huge numkeys is a clean error for a user with key permissions} {
+        r ACL SETUSER numkeys-test on nopass +@all %RW~key*
+        test_defer {r ACL DELUSER numkeys-test}
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd AUTH numkeys-test ""
+
+        # LONG_MAX on 64-bit builds, out of range on 32-bit builds.
+        set numkeys 9223372036854775807
+        assert_error "ERR *" {$rd LMPOP $numkeys key LEFT}
+        assert_error "ERR *" {$rd BLMPOP 1 $numkeys key LEFT}
+        assert_error "ERR *" {$rd ZMPOP $numkeys key MIN}
+        assert_error "ERR *" {$rd BZMPOP 1 $numkeys key MIN}
+        assert_error "ERR *" {$rd SINTERCARD $numkeys key}
+    }
+
     test {Test general keyspace commands require some type of permission to execute} {
         assert_equal "OK" [r ACL DRYRUN command-test touch read]
         assert_equal "OK" [r ACL DRYRUN command-test touch write]

@@ -748,6 +748,15 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         return;
     }
 
+    /* Unless it is the primary or the AOF client, the client becomes the link
+     * the import is received on, which takes a connection. The temp client a
+     * script or a module call runs on has none, and is reused after the call. */
+    if (!c->conn && !mustObeyClient(c)) {
+        addReplyError(c, "CLUSTER SYNCSLOTS ESTABLISH is not allowed from "
+                         "scripts or modules");
+        return;
+    }
+
     if (!mustObeyClient(c) && validateSlotMigrationCanStartOrReply(c) == C_ERR) {
         return;
     }

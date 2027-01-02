@@ -313,6 +313,18 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
     set node2_id [R 2 CLUSTER MYID]
     set fake_jobname "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+    test "CLUSTER SYNCSLOTS ESTABLISH from a script is rejected and keeps the node alive" {
+        # server.call runs the command on a pooled temp client that has no
+        # connection to carry the import, so it must be rejected rather than
+        # bound to a new import job.
+        catch {
+            R 0 EVAL {return server.call('CLUSTER','SYNCSLOTS','ESTABLISH','SOURCE',ARGV[1],'NAME',ARGV[2],'SLOTSRANGE',ARGV[3],ARGV[3])} 0 $node2_id $fake_jobname 16383
+        } err
+        assert_match "*ERR*" $err
+        assert_equal PONG [R 0 PING]
+        assert_equal "" [get_migration_by_name 0 $fake_jobname]
+    }
+
     test "General command interface" {
         assert_error "*wrong number of arguments*" {R 0 CLUSTER MIGRATESLOTS}
         assert_error "*syntax error*" {R 0 CLUSTER MIGRATESLOTS INVALID 0 1}

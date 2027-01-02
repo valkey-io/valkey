@@ -11,6 +11,8 @@
 #define CLUSTER_OK 0                                /* Everything looks ok */
 #define CLUSTER_FAIL 1                              /* The cluster can't work */
 #define CLUSTER_NAMELEN 40                          /* sha1 hex length */
+#define CLUSTER_HUMAN_NODENAME_MAX_LEN 256          /* Human nodenames are shorter than this */
+#define CLUSTER_AVAILABILITY_ZONE_MAX_LEN 256       /* Availability zones are shorter than this */
 
 /* Reason why the cluster state changes to fail. When adding new reasons,
  * make sure to update clusterLogFailReason. */

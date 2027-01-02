@@ -784,3 +784,60 @@ tags {"benchmark network external:skip cluster"} {
         }
     }
 }
+
+tags {"benchmark network external:skip"} {
+    if {!$::tls} { ;# fake_redis_node doesn't support TLS
+        test {benchmark: cluster mode rejects invalid CLUSTER SLOTS ranges} {
+            set tclsh [info nameofexecutable]
+            set script "tests/helpers/fake_redis_node.tcl"
+            set node_id [string repeat "0" 40]
+            foreach range {{16384 16384} {-1 -1} {0 20000} {10 5} {4294967296 4294967296}} {
+                lassign $range from to
+                set port [find_available_port $::baseport $::portcount]
+                set reply "*1\n*3\n:${from}\n:${to}\n*3\n\$9\n127.0.0.1\n:${port}\n\$40\n${node_id}"
+                set p [exec $tclsh $script $port "CLUSTER SLOTS" $reply &]
+                try {
+                    wait_for_condition 50 50 {
+                        [catch {close [socket "127.0.0.1" $port]}] == 0
+                    } else {
+                        fail "Failed to start fake Valkey node"
+                    }
+                    set cmd [valkeybenchmark 127.0.0.1 $port "--cluster -c 1 -n 1 -t set -q"]
+                    set code [catch {exec {*}$cmd 2>@1} output opt]
+                } finally {
+                    catch {exec kill $p}
+                }
+                assert_equal 1 $code
+                set errcode [dict get $opt -errorcode]
+                assert_equal CHILDSTATUS [lindex $errcode 0]
+                assert_equal 1 [lindex $errcode 2]
+                assert_match "*invalid slot range*" $output
+            }
+        }
+
+        test {benchmark: cluster mode rejects duplicate slots exceeding CLUSTER_SLOTS} {
+            set tclsh [info nameofexecutable]
+            set script "tests/helpers/fake_redis_node.tcl"
+            set node_id [string repeat "0" 40]
+            set port [find_available_port $::baseport $::portcount]
+            set reply "*2\n*3\n:0\n:16383\n*3\n\$9\n127.0.0.1\n:${port}\n\$40\n${node_id}\n*3\n:0\n:0\n*3\n\$9\n127.0.0.1\n:${port}\n\$40\n${node_id}"
+            set p [exec $tclsh $script $port "CLUSTER SLOTS" $reply &]
+            try {
+                wait_for_condition 50 50 {
+                    [catch {close [socket "127.0.0.1" $port]}] == 0
+                } else {
+                    fail "Failed to start fake Valkey node"
+                }
+                set cmd [valkeybenchmark 127.0.0.1 $port "--cluster -c 1 -n 1 -t set -q"]
+                set code [catch {exec {*}$cmd 2>@1} output opt]
+            } finally {
+                catch {exec kill $p}
+            }
+            assert_equal 1 $code
+            set errcode [dict get $opt -errorcode]
+            assert_equal CHILDSTATUS [lindex $errcode 0]
+            assert_equal 1 [lindex $errcode 2]
+            assert_match "*too many slots*" $output
+        }
+    }
+}

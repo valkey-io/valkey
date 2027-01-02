@@ -3098,11 +3098,33 @@ void sentinelSendPeriodicCommands(sentinelValkeyInstance *ri) {
     mstime_t info_period, ping_period;
     int retval;
 
-    /* Return ASAP if we have already a PING or INFO already pending, or
-     * in the case the instance is not properly connected. */
+    /* Return ASAP in the case the instance is not properly connected. */
     if (ri->link->disconnected) return;
 
-    /* For INFO, PING, PUBLISH that are not critical commands to send we
+    /* We ping instances every time the last received pong is older than
+     * the configured 'down-after-milliseconds' time, but every second
+     * anyway if 'down-after-milliseconds' is greater than 1 second. */
+    ping_period = ri->down_after_period;
+    if (ping_period > sentinel_ping_period) ping_period = sentinel_ping_period;
+
+    /* Send PING to all the three kinds of instances.
+     *
+     * PING is deliberately not subject to the pending-commands limit
+     * below: it is what sets act_ping_time, and act_ping_time is what
+     * sentinelCheckSubjectivelyDown() measures to flag the instance
+     * s_down and close a dead command link. If the limit is reached
+     * right after a PONG cleared act_ping_time (for example by an INFO
+     * burst while info_refresh is still 0 on a freshly connected link),
+     * gating PING on the limit means no PING is ever sent again,
+     * act_ping_time stays 0, the elapsed time stays 0, and a link whose
+     * peer silently went away is never detected or reconnected. The
+     * rate is still bounded by ping_period, so exempting PING does not
+     * threaten the memory bound the limit exists for. */
+    if ((now - ri->link->last_pong_time) > ping_period && (now - ri->link->last_ping_time) > ping_period / 2) {
+        sentinelSendPing(ri);
+    }
+
+    /* For INFO and PUBLISH that are not critical commands to send we
      * also have a limit of SENTINEL_MAX_PENDING_COMMANDS. We don't
      * want to use a lot of memory just because a link is not working
      * properly (note that anyway there is a redundant protection about this,
@@ -3125,22 +3147,11 @@ void sentinelSendPeriodicCommands(sentinelValkeyInstance *ri) {
         info_period = sentinel_info_period;
     }
 
-    /* We ping instances every time the last received pong is older than
-     * the configured 'down-after-milliseconds' time, but every second
-     * anyway if 'down-after-milliseconds' is greater than 1 second. */
-    ping_period = ri->down_after_period;
-    if (ping_period > sentinel_ping_period) ping_period = sentinel_ping_period;
-
     /* Send INFO to primaries and replicas, not sentinels. */
     if ((ri->flags & SRI_SENTINEL) == 0 && (ri->info_refresh == 0 || (now - ri->info_refresh) > info_period)) {
         retval = valkeyAsyncCommand(ri->link->cc, sentinelInfoReplyCallback, ri, "%s",
                                     sentinelInstanceMapCommand(ri, "INFO"));
         if (retval == C_OK) ri->link->pending_commands++;
-    }
-
-    /* Send PING to all the three kinds of instances. */
-    if ((now - ri->link->last_pong_time) > ping_period && (now - ri->link->last_ping_time) > ping_period / 2) {
-        sentinelSendPing(ri);
     }
 
     /* PUBLISH hello messages to all the three kinds of instances. */

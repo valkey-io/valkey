@@ -59,7 +59,8 @@ Atomic slot migration utilizes a completely different process than
    similar to how a replication link is initialized.
 2. Once established, the source node uses a new internal command -
    `CLUSTER SYNCSLOTS` - to inform the target of the migration.
-3. The source node then forks a child process to do a one-time snapshot of the
+3. The source node waits for any background save or active child process to
+   finish, then forks a child process to do a one-time snapshot of the
    slot contents. The fork iterates all hash slots and serializes their contents
    over the slot migration link. The contents are subsequently replicated to any
    replicas of the target node.

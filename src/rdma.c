@@ -110,11 +110,9 @@ typedef struct RdmaContext {
 
     /* TX */
     RdmaXfer tx;
-    char *tx_addr;      /* remote transfer buffer address */
-    uint32_t tx_key;    /* remote transfer buffer key */
-    uint32_t tx_length; /* remote transfer buffer length */
-    uint32_t tx_offset; /* remote transfer buffer offset */
-    uint32_t tx_ops;    /* operations on remote transfer */
+    char *tx_addr;   /* remote transfer buffer address */
+    uint32_t tx_key; /* remote transfer buffer key */
+    uint32_t tx_ops; /* operations on remote transfer */
 
     /* RX */
     RdmaXfer rx;
@@ -188,7 +186,7 @@ static int rdmaPostRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCm
     recv_wr.next = NULL;
 
     ret = ibv_post_recv(cm_id->qp, &recv_wr, &bad_wr);
-    if (ret && (ret != EAGAIN)) {
+    if (ret) {
         serverLog(LL_WARNING, "RDMA: post recv failed: %s (%d)", strerror(ret), ret);
         return C_ERR;
     }
@@ -220,9 +218,11 @@ static void *rdmaMemoryAlloc(size_t size) {
         serverPanic("failed to allocate memory for RDMA region");
     }
 
-    madvise(ptr, real_size, MADV_DONTDUMP);                 /* no need to dump this VMA on coredump */
-    mprotect(ptr, page_size, PROT_NONE);                    /* top page of this VMA */
-    mprotect(ptr + size + page_size, page_size, PROT_NONE); /* bottom page of this VMA */
+    madvise(ptr, real_size, MADV_DONTDUMP); /* no need to dump this VMA on coredump */
+    if (mprotect(ptr, page_size, PROT_NONE) ||
+        mprotect(ptr + aligned_size + page_size, page_size, PROT_NONE)) {
+        serverPanic("failed to protect RDMA guard pages: %s", strerror(errno));
+    }
 
     return ptr + page_size;
 }
@@ -248,6 +248,23 @@ static void rdmaMemoryFree(void *ptr, size_t size) {
     }
 }
 
+static int rdmaFreeSendbuf(RdmaContext *ctx, bool teardown) {
+    if (ctx->tx.mr) {
+        int ret = ibv_dereg_mr(ctx->tx.mr);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to deregister send MR: %s (%d)", strerror(ret), ret);
+            /* On resize, keep the mapping for a retry after the QP is destroyed. */
+            if (!teardown) return C_ERR;
+        }
+        ctx->tx.mr = NULL;
+    }
+
+    rdmaMemoryFree(ctx->tx.addr, ctx->tx.length);
+    ctx->tx.addr = NULL;
+    ctx->tx.length = 0;
+    return C_OK;
+}
+
 static void rdmaDestroyIoBuf(RdmaContext *ctx) {
     if (ctx->rx.mr) {
         int ret = ibv_dereg_mr(ctx->rx.mr);
@@ -260,16 +277,7 @@ static void rdmaDestroyIoBuf(RdmaContext *ctx) {
     rdmaMemoryFree(ctx->rx.addr, ctx->rx.length);
     ctx->rx.addr = NULL;
 
-    if (ctx->tx.mr) {
-        int ret = ibv_dereg_mr(ctx->tx.mr);
-        if (ret) {
-            serverLog(LL_WARNING, "RDMA: failed to deregister send MR: %s (%d)", strerror(ret), ret);
-        }
-        ctx->tx.mr = NULL;
-    }
-
-    rdmaMemoryFree(ctx->tx.addr, ctx->tx.length);
-    ctx->tx.addr = NULL;
+    rdmaFreeSendbuf(ctx, true);
 
     if (ctx->cmd_mr) {
         int ret = ibv_dereg_mr(ctx->cmd_mr);
@@ -368,7 +376,11 @@ static int rdmaCreateResource(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     }
 
     ctx->cq = cq;
-    ibv_req_notify_cq(cq, 0);
+    ret = ibv_req_notify_cq(cq, 0);
+    if (ret) {
+        serverLog(LL_WARNING, "RDMA: notify CQ error: %s (%d)", strerror(ret), ret);
+        return C_ERR;
+    }
 
     memset(&init_attr, 0, sizeof(init_attr));
     init_attr.cap.max_send_wr = VALKEY_RDMA_MAX_WQE;
@@ -422,31 +434,31 @@ static void rdmaReleaseResource(struct rdma_cm_id *cm_id) {
 static int rdmaAdjustSendbuf(RdmaContext *ctx, unsigned int length) {
     int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
 
-    if (length == ctx->tx_length) {
+    if (length == 0) {
+        serverLog(LL_WARNING, "RDMA: invalid zero-length transfer buffer");
+        return C_ERR;
+    }
+
+    if (length == ctx->tx.length) {
         return C_OK;
     }
 
-    /* try to free old MR & buffer */
-    if (ctx->tx_length) {
-        ibv_dereg_mr(ctx->tx.mr);
-        zlibc_free(ctx->tx.addr);
-        ctx->tx_length = 0;
-    }
-
-    /* create a new buffer & MR */
+    if (rdmaFreeSendbuf(ctx, false) == C_ERR) return C_ERR;
     ctx->tx.addr = rdmaMemoryAlloc(length);
-    ctx->tx_length = length;
+    ctx->tx.length = length;
     ctx->tx.mr = ibv_reg_mr(ctx->pd, ctx->tx.addr, length, access);
     if (!ctx->tx.mr) {
-        serverRdmaError(server.neterr, "RDMA: reg send mr failed: %s", strerror(errno));
-        serverLog(LL_WARNING, "RDMA: FATAL error, recv corrupted cmd");
-        zlibc_free(ctx->tx.addr);
-        ctx->tx.addr = NULL;
-        ctx->tx_length = 0;
+        serverLog(LL_WARNING, "RDMA: reg send mr failed: %s", strerror(errno));
+        rdmaFreeSendbuf(ctx, true);
         return C_ERR;
     }
 
     return C_OK;
+}
+
+static inline void rdmaResetSendCommand(ValkeyRdmaCmd *cmd) {
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->keepalive.opcode = VALKEY_RDMA_INVALID_OPCODE;
 }
 
 static int rdmaSendCommand(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCmd *cmd) {
@@ -463,7 +475,10 @@ static int rdmaSendCommand(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdm
         }
     }
 
-    assert(i < 2 * VALKEY_RDMA_MAX_WQE);
+    if (i == 2 * VALKEY_RDMA_MAX_WQE) {
+        serverLog(LL_WARNING, "RDMA: no free command send slots");
+        return C_ERR;
+    }
 
     memcpy(_cmd, cmd, sizeof(ValkeyRdmaCmd));
     sge.addr = (uint64_t)(uintptr_t)_cmd;
@@ -479,6 +494,7 @@ static int rdmaSendCommand(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdm
     ret = ibv_post_send(cm_id->qp, &send_wr, &bad_wr);
     if (ret) {
         serverLog(LL_WARNING, "RDMA: post send failed: %d", ret);
+        rdmaResetSendCommand(_cmd);
         return C_ERR;
     }
 
@@ -523,9 +539,7 @@ static int rdmaHandleEstablished(struct rdma_cm_event *ev) {
     struct rdma_cm_id *cm_id = ev->id;
     RdmaContext *ctx = cm_id->context;
 
-    connRdmaRegisterRx(ctx, cm_id);
-
-    return C_OK;
+    return connRdmaRegisterRx(ctx, cm_id);
 }
 
 static inline void rdmaDelKeepalive(aeEventLoop *el, RdmaContext *ctx) {
@@ -537,24 +551,22 @@ static inline void rdmaDelKeepalive(aeEventLoop *el, RdmaContext *ctx) {
     ctx->keepalive_te = AE_ERR;
 }
 
-static int rdmaHandleDisconnect(aeEventLoop *el, struct rdma_cm_event *ev) {
-    struct rdma_cm_id *cm_id = ev->id;
-    RdmaContext *ctx = cm_id->context;
-    if (!ctx) return C_OK; /* Listener event. */
-    connection *conn = ctx->conn;
-    if (!conn) return C_OK;
+/* Let rdmaProcessPendingData run the connection handlers even without pending writes. */
+static inline void rdmaScheduleClose(connection *conn, ConnectionState state) {
     rdma_connection *rdma_conn = (rdma_connection *)conn;
 
-    rdmaDelKeepalive(el, ctx);
-    conn->state = CONN_STATE_CLOSED;
-
-    /* we can't close connection now, let's mark this connection as closed state */
+    rdmaDelKeepalive(server.el, rdma_conn->cm_id->context);
+    conn->state = state;
     if (rdma_conn->pending_list_node == NULL) {
         listAddNodeTail(pending_list, conn);
         rdma_conn->pending_list_node = listLast(pending_list);
     }
+}
 
-    return C_OK;
+static void rdmaHandleDisconnect(struct rdma_cm_event *ev) {
+    RdmaContext *ctx = ev->id->context;
+    if (!ctx || !ctx->conn) return;
+    rdmaScheduleClose(ctx->conn, CONN_STATE_CLOSED);
 }
 
 static int connRdmaHandleRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCmd *cmd, uint32_t byte_len) {
@@ -564,32 +576,27 @@ static int connRdmaHandleRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, Valkey
     }
 
     switch (ntohs(cmd->keepalive.opcode)) {
-    case GetServerFeature: connRdmaGetFeature(ctx, cm_id, cmd); break;
+    case GetServerFeature:
+        if (connRdmaGetFeature(ctx, cm_id, cmd) == C_ERR) return C_ERR;
+        break;
 
-    case SetClientFeature: connRdmaSetFeature(ctx, cm_id, cmd); break;
+    case SetClientFeature:
+        if (connRdmaSetFeature(ctx, cm_id, cmd) == C_ERR) return C_ERR;
+        break;
 
     case Keepalive: break;
 
     case RegisterXferMemory:
+        if (rdmaAdjustSendbuf(ctx, ntohl(cmd->memory.length)) == C_ERR) return C_ERR;
         ctx->tx_addr = (char *)(uintptr_t)ntohu64(cmd->memory.addr);
-        ctx->tx.length = ntohl(cmd->memory.length);
         ctx->tx_key = ntohl(cmd->memory.key);
         ctx->tx.offset = 0;
-        rdmaAdjustSendbuf(ctx, ctx->tx.length);
         break;
 
     default: serverLog(LL_WARNING, "RDMA: FATAL error, unknown cmd"); return C_ERR;
     }
 
     return rdmaPostRecv(ctx, cm_id, cmd);
-}
-
-static int connRdmaHandleSend(ValkeyRdmaCmd *cmd) {
-    /* clear cmd and mark this cmd has already sent */
-    memset(cmd, 0x00, sizeof(*cmd));
-    cmd->keepalive.opcode = VALKEY_RDMA_INVALID_OPCODE;
-
-    return C_OK;
 }
 
 static int connRdmaHandleRecvImm(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCmd *cmd, uint32_t byte_len) {
@@ -675,10 +682,7 @@ pollcq:
 
     case IBV_WC_SEND:
         cmd = (ValkeyRdmaCmd *)(uintptr_t)wc.wr_id;
-        if (connRdmaHandleSend(cmd) == C_ERR) {
-            return C_ERR;
-        }
-
+        rdmaResetSendCommand(cmd);
         break;
 
     default: serverLog(LL_WARNING, "RDMA: unexpected opcode 0x[%x]", wc.opcode); return C_ERR;
@@ -728,7 +732,11 @@ static connection *connCreateAcceptedRdma(int fd, void *priv) {
     RdmaContext *ctx = rdma_conn->cm_id->context;
     ctx->conn = &rdma_conn->c;
     /* The comp channel fd should be always non block */
-    connNonBlock(&rdma_conn->c);
+    if (connNonBlock(&rdma_conn->c) != C_OK) {
+        rdma_conn->c.last_errno = errno;
+        rdma_conn->c.state = CONN_STATE_ERROR;
+        serverLog(LL_WARNING, "RDMA: failed to set completion channel non-blocking: %s", strerror(errno));
+    }
 
     return (connection *)rdma_conn;
 }
@@ -738,15 +746,13 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
     connection *conn = &rdma_conn->c;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
-    int ret = 0;
 
     UNUSED(el);
     UNUSED(fd);
     UNUSED(mask);
 
-    ret = connRdmaHandleCq(rdma_conn);
-    if (ret == C_ERR) {
-        conn->state = CONN_STATE_ERROR;
+    if (connRdmaHandleCq(rdma_conn) == C_ERR) {
+        rdmaScheduleClose(conn, CONN_STATE_ERROR);
         return;
     }
 
@@ -765,8 +771,9 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
     }
 
     /* recv buf is full, register a new RX buffer */
-    if (ctx->rx.pos == ctx->rx.length) {
-        connRdmaRegisterRx(ctx, cm_id);
+    if (ctx->rx.pos == ctx->rx.length && connRdmaRegisterRx(ctx, cm_id) == C_ERR) {
+        rdmaScheduleClose(conn, CONN_STATE_ERROR);
+        return;
     }
 
     /* RDMA comp channel has no POLLOUT event, try to send remaining buffer */
@@ -783,19 +790,24 @@ static long long rdmaKeepaliveTimeProc(struct aeEventLoop *el, long long id, voi
 
     UNUSED(el);
     UNUSED(id);
-    if (conn && conn->state == CONN_STATE_CONNECTED) {
-        cmd.keepalive.opcode = htons(Keepalive);
-        if (rdmaSendCommand(ctx, cm_id, &cmd) == C_OK) return VALKEY_RDMA_KEEPALIVE_MS;
+    if (!conn || conn->state != CONN_STATE_CONNECTED) {
+        ctx->keepalive_te = AE_ERR;
+        return AE_NOMORE;
     }
 
+    cmd.keepalive.opcode = htons(Keepalive);
+    if (rdmaSendCommand(ctx, cm_id, &cmd) == C_OK) return VALKEY_RDMA_KEEPALIVE_MS;
+
     ctx->keepalive_te = AE_ERR;
+    rdmaScheduleClose(conn, CONN_STATE_ERROR);
     return AE_NOMORE;
 }
 
 static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *ev, char *ip, size_t ip_len, int *port) {
     int ret = C_OK;
     struct rdma_cm_id *cm_id = ev->id;
-    struct sockaddr_storage caddr;
+    struct sockaddr *peer = rdma_get_peer_addr(cm_id);
+    const void *addr;
     RdmaContext *ctx = NULL;
     struct rdma_conn_param conn_param = {
         .responder_resources = 1,
@@ -803,15 +815,21 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
         .retry_count = 5,
     };
 
-    memcpy(&caddr, &cm_id->route.addr.dst_addr, sizeof(caddr));
-    if (caddr.ss_family == AF_INET) {
-        struct sockaddr_in *s = (struct sockaddr_in *)&caddr;
-        if (ip) inet_ntop(AF_INET, (void *)&(s->sin_addr), ip, ip_len);
+    if (peer->sa_family == AF_INET) {
+        struct sockaddr_in *s = (struct sockaddr_in *)peer;
+        addr = &s->sin_addr;
         if (port) *port = ntohs(s->sin_port);
-    } else {
-        struct sockaddr_in6 *s = (struct sockaddr_in6 *)&caddr;
-        if (ip) inet_ntop(AF_INET6, (void *)&(s->sin6_addr), ip, ip_len);
+    } else if (peer->sa_family == AF_INET6) {
+        struct sockaddr_in6 *s = (struct sockaddr_in6 *)peer;
+        addr = &s->sin6_addr;
         if (port) *port = ntohs(s->sin6_port);
+    } else {
+        serverRdmaError(err, "RDMA: unsupported peer address family: %d", peer->sa_family);
+        goto free_rdma;
+    }
+    if (ip && inet_ntop(peer->sa_family, addr, ip, ip_len) == NULL) {
+        serverRdmaError(err, "RDMA: failed to format peer address: %s", strerror(errno));
+        goto free_rdma;
     }
 
     ctx = zcalloc(sizeof(RdmaContext));
@@ -837,10 +855,12 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
 
 free_rdma:
     rdma_reject(cm_id, NULL, 0);
-    rdmaDelKeepalive(el, ctx);
-    rdmaReleaseResource(cm_id);
-    cm_id->context = NULL;
-    zfree(ctx);
+    if (ctx) {
+        rdmaDelKeepalive(el, ctx);
+        rdmaReleaseResource(cm_id);
+        cm_id->context = NULL;
+        zfree(ctx);
+    }
     return C_ERR;
 }
 
@@ -895,7 +915,13 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
         }
         break;
 
-    case RDMA_CM_EVENT_ESTABLISHED: ret = rdmaHandleEstablished(ev); break;
+    case RDMA_CM_EVENT_ESTABLISHED:
+        if (rdmaHandleEstablished(ev) == C_ERR) {
+            RdmaContext *ctx = ev->id->context;
+            rdmaScheduleClose(ctx->conn, CONN_STATE_ERROR);
+        }
+        ret = C_OK;
+        break;
 
     case RDMA_CM_EVENT_UNREACHABLE:
     case RDMA_CM_EVENT_ADDR_ERROR:
@@ -905,7 +931,7 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
     case RDMA_CM_EVENT_ADDR_CHANGE:
     case RDMA_CM_EVENT_DISCONNECTED:
     case RDMA_CM_EVENT_TIMEWAIT_EXIT:
-        rdmaHandleDisconnect(el, ev);
+        rdmaHandleDisconnect(ev);
         ret = C_OK;
         break;
 
@@ -952,14 +978,44 @@ static void connRdmaAcceptHandler(aeEventLoop *el, int fd, void *privdata, int m
     }
 }
 
+/* Queued pipeline commands can postpone reads without any I/O in flight. */
+static inline bool rdmaConnHasActiveAsyncIO(connection *conn) {
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    if (!rdma_conn->postpone_mask) return false;
+
+    if (connGetOwnerKind(conn) == CONN_OWNER_CLIENT) {
+        client *c = connGetPrivateData(conn);
+        if (c) return clientConnPostponeMaskFromIOState(c) != 0;
+    }
+
+    return true;
+}
+
+/* Resume a deferred close once the connection handlers can run again. */
+static inline bool rdmaHandleTerminalState(connection *conn) {
+    if (conn->state != CONN_STATE_ERROR && conn->state != CONN_STATE_CLOSED) return false;
+
+    if (!rdmaConnHasActiveAsyncIO(conn)) rdmaScheduleClose(conn, conn->state);
+    return true;
+}
+
 static int connRdmaSetRwHandler(connection *conn) {
     /* IB channel only has POLLIN event */
-    if (conn->read_handler || conn->write_handler) {
-        if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR) {
-            return C_ERR;
-        }
-    } else {
+    if (!conn->read_handler && !conn->write_handler) {
         aeDeleteFileEvent(server.el, conn->fd, AE_READABLE);
+        return C_OK;
+    }
+
+    if (rdmaHandleTerminalState(conn)) return C_ERR;
+
+    if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE, conn->type->ae_handler, conn) == AE_ERR) {
+        conn->last_errno = errno;
+        if (conn->state == CONN_STATE_ACCEPTING) {
+            conn->state = CONN_STATE_ERROR;
+        } else if (conn->state == CONN_STATE_CONNECTED) {
+            rdmaScheduleClose(conn, CONN_STATE_ERROR);
+        }
+        return C_ERR;
     }
 
     return C_OK;
@@ -1017,6 +1073,15 @@ static int rdmaConnect(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
         return C_ERR;
     }
 
+    if (anetNonBlock(NULL, ctx->comp_channel->fd) != ANET_OK) {
+        serverLog(LL_WARNING, "RDMA: failed to set completion channel non-blocking: %s", strerror(errno));
+        return C_ERR;
+    }
+    if (anetCloexec(ctx->comp_channel->fd) == ANET_ERR) {
+        serverLog(LL_WARNING, "RDMA: failed to set close-on-exec on completion channel: %s", strerror(errno));
+        return C_ERR;
+    }
+
     /* rdma connect with param */
     conn_param.responder_resources = 1;
     conn_param.initiator_depth = 1;
@@ -1025,9 +1090,6 @@ static int rdmaConnect(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     if (rdma_connect(cm_id, &conn_param)) {
         return C_ERR;
     }
-
-    anetNonBlock(NULL, ctx->comp_channel->fd);
-    anetCloexec(ctx->comp_channel->fd);
 
     return C_OK;
 }
@@ -1072,24 +1134,25 @@ static void rdmaCMeventHandler(struct aeEventLoop *el, int fd, void *clientData,
         break;
 
     case RDMA_CM_EVENT_ESTABLISHED:
-        rdmaHandleEstablished(ev);
+        if (rdmaHandleEstablished(ev) == C_ERR) {
+            rdmaConnectFailed(rdma_conn);
+            break;
+        }
+        ctx->conn = conn;
         conn->state = CONN_STATE_CONNECTED;
         conn->fd = ctx->comp_channel->fd;
-        if (conn->conn_handler) {
-            callHandler(conn, conn->conn_handler);
-        }
         break;
 
     case RDMA_CM_EVENT_UNREACHABLE:
     case RDMA_CM_EVENT_ROUTE_ERROR:
     case RDMA_CM_EVENT_ADDR_ERROR:
+    case RDMA_CM_EVENT_CONNECT_ERROR:
     case RDMA_CM_EVENT_REJECTED: rdmaConnectFailed(rdma_conn); break;
 
-    case RDMA_CM_EVENT_CONNECT_ERROR:
     case RDMA_CM_EVENT_TIMEWAIT_EXIT:
     case RDMA_CM_EVENT_CONNECT_REQUEST:
     case RDMA_CM_EVENT_ADDR_CHANGE:
-    case RDMA_CM_EVENT_DISCONNECTED: rdmaHandleDisconnect(el, ev); break;
+    case RDMA_CM_EVENT_DISCONNECTED: rdmaHandleDisconnect(ev); break;
 
     case RDMA_CM_EVENT_MULTICAST_JOIN:
     case RDMA_CM_EVENT_MULTICAST_ERROR:
@@ -1102,13 +1165,13 @@ static void rdmaCMeventHandler(struct aeEventLoop *el, int fd, void *clientData,
         serverLog(LL_NOTICE, "RDMA: ack CM event failed: %s", strerror(errno));
     }
 
-    /* connection error or closed by remote peer */
-    if (conn->state == CONN_STATE_ERROR) {
-        callHandler(conn, conn->conn_handler);
+    /* Acknowledge the event before the callback can close the connection and destroy its CM ID. */
+    if (conn->conn_handler && (ev_type == RDMA_CM_EVENT_ESTABLISHED || conn->state == CONN_STATE_ERROR)) {
+        if (!callHandler(conn, conn->conn_handler)) return;
+        conn->conn_handler = NULL;
     }
 }
 
-/* free resource during connection close */
 static int rdmaResolveAddr(rdma_connection *rdma_conn, const char *addr, int port, const char *src_addr) {
     struct addrinfo hints, *servinfo = NULL, *p = NULL;
     struct rdma_event_channel *cm_channel = NULL;
@@ -1120,22 +1183,20 @@ static int rdmaResolveAddr(rdma_connection *rdma_conn, const char *addr, int por
     int ret = C_ERR;
 
     UNUSED(src_addr);
-    ctx = zcalloc(sizeof(RdmaContext));
-    if (!ctx) {
-        serverLog(LL_WARNING, "RDMA: Out of memory");
-        goto out;
-    }
-
     cm_channel = rdma_create_event_channel();
     if (!cm_channel) {
         serverLog(LL_WARNING, "RDMA: create event channel failed");
-        goto out;
+        return C_ERR;
     }
+    ctx = zcalloc(sizeof(RdmaContext));
+    ctx->keepalive_te = AE_ERR;
     ctx->cm_channel = cm_channel;
 
     if (rdma_create_id(cm_channel, &cm_id, (void *)ctx, RDMA_PS_TCP)) {
         serverLog(LL_WARNING, "RDMA: create id failed");
-        goto out;
+        rdma_destroy_event_channel(cm_channel);
+        zfree(ctx);
+        return C_ERR;
     }
     rdma_conn->cm_id = cm_id;
 
@@ -1197,7 +1258,10 @@ static int connRdmaWait(connection *conn, long start, long timeout) {
 
     remaining = timeout - elapsed;
     wait = (remaining < VALKEY_RDMA_SYNCIO_RES) ? remaining : VALKEY_RDMA_SYNCIO_RES;
-    aeWait(conn->fd, AE_READABLE, wait);
+    if (aeWait(conn->fd, AE_READABLE, wait) == -1 && errno != EINTR && errno != EAGAIN) {
+        conn->state = CONN_STATE_ERROR;
+        return C_ERR;
+    }
     elapsed = mstime() - start;
     if (elapsed >= timeout) {
         errno = ETIMEDOUT;
@@ -1579,7 +1643,12 @@ static int rdmaServer(char *err, int port, char *bindaddr, int af, rdma_listener
 
     listen_channel = rdma_create_event_channel();
     if (!listen_channel) {
-        serverLog(LL_WARNING, "RDMA: create event channel failed");
+        serverRdmaError(err, "RDMA: create event channel failed: %s", strerror(errno));
+        goto error;
+    }
+    if (anetNonBlock(err, listen_channel->fd) != ANET_OK) goto error;
+    if (anetCloexec(listen_channel->fd) == ANET_ERR) {
+        serverRdmaError(err, "RDMA: failed to set close-on-exec on listener channel: %s", strerror(errno));
         goto error;
     }
 
@@ -1600,7 +1669,10 @@ static int rdmaServer(char *err, int port, char *bindaddr, int af, rdma_listener
             goto error;
         }
 
-        rdma_set_option(listen_cmid, RDMA_OPTION_ID, RDMA_OPTION_ID_AFONLY, &afonly, sizeof(afonly));
+        if (rdma_set_option(listen_cmid, RDMA_OPTION_ID, RDMA_OPTION_ID_AFONLY, &afonly, sizeof(afonly))) {
+            serverRdmaError(err, "RDMA: failed to set RDMA_OPTION_ID_AFONLY: %s", strerror(errno));
+            goto error;
+        }
 
         if (rdma_bind_addr(listen_cmid, (struct sockaddr *)&sock_addr)) {
             serverRdmaError(err, "RDMA: bind addr error: %s", strerror(errno));
@@ -1649,6 +1721,8 @@ static int connRdmaIsLocal(connection *conn) {
     return -1;
 }
 
+static void connRdmaCloseListener(connListener *listener);
+
 int connRdmaListen(connListener *listener) {
     int j, ret;
     char **bindaddr = listener->bindaddr;
@@ -1681,14 +1755,11 @@ int connRdmaListen(connListener *listener) {
 
         if (ret == ANET_ERR) {
             serverLog(LL_WARNING, "RDMA: Could not create server for %s:%d: %s", addr, port, server.neterr);
-
+            connRdmaCloseListener(listener);
             return C_ERR;
         }
 
-        int fd = rdma_listener->cm_channel->fd;
-        anetNonBlock(NULL, fd);
-        anetCloexec(fd);
-        listener->fd[listener->count++] = fd;
+        listener->fd[listener->count++] = rdma_listener->cm_channel->fd;
         rdma_listener++;
     }
 
@@ -1816,6 +1887,9 @@ static int rdmaProcessPendingData(void) {
             listDelNode(pending_list, ln);
             rdma_conn->pending_list_node = NULL;
 
+            /* updateRdmaState will requeue the close when I/O completes. */
+            if (rdmaConnHasActiveAsyncIO(conn)) continue;
+
             /* Invoke both read_handler and write_handler, unless read_handler
                returns 0, indicating the connection has closed, in which case
                write_handler will be skipped. */
@@ -1844,9 +1918,9 @@ static void postPoneUpdateRdmaState(struct connection *conn, int postpone_mask) 
 }
 
 static void updateRdmaState(struct connection *conn) {
-    rdma_connection *rdma_conn = (rdma_connection *)conn;
-    connRdmaSetRwHandler(conn);
-    connRdmaEventHandler(NULL, -1, rdma_conn, 0);
+    if (rdmaHandleTerminalState(conn)) return;
+    if (connRdmaSetRwHandler(conn) == C_ERR) return;
+    connRdmaEventHandler(NULL, -1, conn, 0);
 }
 
 static ConnectionType CT_RDMA = {

@@ -245,12 +245,21 @@ start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft
         raft_begin_handoff $src $dst 16383 "{6ZJ}:handoff"
 
         # The source hands off its last slot, and is removed while it's cut off.
+        # Before that, it acks an entry that it never learns is committed.
         for {set i 0} {$i < 4} {incr i} {
             R $i DEBUG DISABLE-CLUSTER-RECONNECTION 1
             test_defer [list R $i DEBUG DISABLE-CLUSTER-RECONNECTION 0]
         }
+        foreach i {1 2} {pause_process [srv -$i pid]}
+        R 0 CONFIG SET cluster-announce-hostname host-0
+        wait_for_condition 100 10 {
+            [CI $src cluster_raft_log_entries] > [CI $src cluster_raft_last_applied]
+        } else {
+            fail "The source didn't get the entry"
+        }
         for {set i 0} {$i < 4} {incr i} {
             if {$i == $src} continue
+            if {$i != 0} {resume_process [srv -$i pid]}
             R $src DEBUG CLUSTERLINK KILL all [R $i CLUSTER MYID]
             R $i DEBUG CLUSTERLINK KILL all $src_id
         }

@@ -1393,6 +1393,8 @@ static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
     clusterDelNodeSlots(myself);
     clusterRaftForgetMyself();
     clusterRaftOnSlotOwnershipApplied();
+    /* The entries left in our log are never applied, so don't wait for them. */
+    rs->slot_change_pending = 0;
     freeClusterLink(link); /* Unbound by clusterRaftForgetMyself(). */
     return 0;
 }

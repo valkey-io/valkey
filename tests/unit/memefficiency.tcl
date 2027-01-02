@@ -390,6 +390,38 @@ run_solo {defrag} {
         }
     }
 
+    proc test_path_hash {type} {
+        set title "Active Defrag path hash: $type"
+        test $title {
+            set n 80000
+            set prefix [binary format H* 00ff]
+            set val [string repeat A 250]
+            set small [string repeat B 60]
+            perform_defrag_test $title populate {
+                set rd [valkey_deferring_client]
+                $rd client reply off
+                for {set j 0} {$j < $n} {incr j} {
+                    # Small keys, a large tree of listpacks and a single large hash.
+                    $rd phset k$j /a fields 1 f $val
+                    $rd phset paths $prefix$j fields 1 f $small
+                    $rd phset fields {} fields 1 f$j $val
+                    if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
+                }
+            } fragment {
+                for {set j 0} {$j < $n} {incr j 2} {
+                    $rd del k$j
+                    $rd phdel paths $prefix$j
+                    $rd phdel fields {} f$j
+                    if {$j % 1000 == 998} {client_reply_off_wait_for_server $rd}
+                }
+                $rd close
+            }
+            assert_equal [list $val] [r phget k1 /a f]
+            assert_equal [list $small] [r phget paths ${prefix}1 f]
+            assert_equal [list $val] [r phget fields {} f1]
+        }
+    }
+
     proc test_big_list {type} {
         set title "Active Defrag big list: $type"
         test $title {
@@ -459,6 +491,7 @@ run_solo {defrag} {
             set RENAME {for i=1,200000 do redis.call('sadd', KEYS[1], i) end} {r rename $src $key}
             zset RENAME {for i=1,200000 do redis.call('zadd', KEYS[1], i, i) end} {r rename $src $key}
             list RENAME {for i=1,200000 do redis.call('rpush', KEYS[1], i) end} {r rename $src $key}
+            pathhash RENAME {for i=1,200000 do redis.call('phset', KEYS[1], '', 'fields', 1, i, i) end} {r rename $src $key}
             set {DEL then HSET} {for i=1,200000 do redis.call('sadd', KEYS[1], i) end} {
                 r multi
                 r del $key
@@ -816,6 +849,7 @@ run_solo {defrag} {
     lappend tests [list test_main_dictionary standalone $aof_overrides] ;# only need AOF for main dict, standalone
     lappend tests [list test_eval_scripts standalone $std_overrides]
     lappend tests [list test_big_hash standalone $std_overrides]
+    lappend tests [list test_path_hash standalone $std_overrides]
     lappend tests [list test_big_list standalone $std_overrides]
     lappend tests [list test_big_set standalone $std_overrides]
     lappend tests [list test_big_zset_random_score standalone $std_overrides]
@@ -829,6 +863,7 @@ run_solo {defrag} {
     lappend tests [list test_main_dictionary cluster $std_overrides]
     lappend tests [list test_eval_scripts cluster $std_overrides]
     lappend tests [list test_big_hash cluster $std_overrides]
+    lappend tests [list test_path_hash cluster $std_overrides]
     lappend tests [list test_big_list cluster $std_overrides]
     lappend tests [list test_big_set cluster $std_overrides]
     lappend tests [list test_big_zset_random_score cluster $std_overrides]

@@ -2287,4 +2287,90 @@ start_server {overrides {save ""}} {
     }
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test "active hash field expiration during forkless bgsave" {
+        # Populate DB 0 with more than BGITER_QUEUE_MAX_LENGTH (10000) keys so
+        # DB 1 remains unscanned while active field expiration runs.
+        # Explicitly select DB 0 because start_server defaults to DB 9.
+        r select 0
+        r debug populate 15000 pre 10
+
+        r debug set-active-expire 0
+
+        r select 1
+        r hset h_partial_lp perm important tmp soon
+        r hpexpire h_partial_lp 500 fields 1 tmp
+        r hset h_all_lp tmp1 soon tmp2 soon
+        r hpexpire h_all_lp 500 fields 2 tmp1 tmp2
+        assert_equal "listpack" [r object encoding h_partial_lp]
+        assert_equal "listpack" [r object encoding h_all_lp]
+
+        r config set hash-max-listpack-entries 0
+        r hset h_partial_ht perm important tmp soon
+        r hpexpire h_partial_ht 500 fields 1 tmp
+        r hset h_all_ht tmp1 soon tmp2 soon
+        r hpexpire h_all_ht 500 fields 2 tmp1 tmp2
+        assert_equal "hashtable" [r object encoding h_partial_ht]
+        assert_equal "hashtable" [r object encoding h_all_ht]
+
+        r config set rdb-key-save-delay 10000
+        r bgsave
+
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1 && [s rdb_current_bgsave_type] eq "forkless"
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        r debug set-active-expire 1
+
+        # Create a post-snapshot hash that expires after the pre-snapshot hashes.
+        # Because DB 1 has only 5 volatile hashes, active expiry scanning h_post
+        # also visits h_partial_* and h_all_* in the same cycle.
+        r hset h_post tmp soon
+        r hpexpire h_post 700 fields 1 tmp
+
+        wait_for_condition 50 100 {
+            [r exists h_post] == 0
+        } else {
+            fail "active field expiration did not reclaim post-snapshot hash during forkless bgsave"
+        }
+
+        # Allow an extra slow expire cycle to visit the pre-snapshot hashes.
+        after 200
+        assert_equal 1 [s rdb_bgsave_in_progress]
+        # Only h_post was reclaimed; pre-snapshot hashes remain untouched.
+        assert_equal 1 [s expired_fields]
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal "forkless" [s rdb_last_bgsave_type]
+
+        # Once the save finishes, active expiry reclaims the pre-snapshot hashes.
+        wait_for_condition 50 100 {
+            [s expired_fields] >= 7 && [r exists h_all_lp] == 0 && [r exists h_all_ht] == 0
+        } else {
+            fail "active field expiration did not resume after forkless bgsave"
+        }
+        assert_equal "important" [r hget h_partial_lp perm]
+        assert_equal "important" [r hget h_partial_ht perm]
+
+        set loglines [count_log_lines 0]
+        r debug reload nosave
+        r select 1
+
+        # Partial expiration must not drop the hash (or its permanent field).
+        assert_equal 1 [r exists h_partial_lp]
+        assert_equal "important" [r hget h_partial_lp perm]
+        assert_equal 1 [r exists h_partial_ht]
+        assert_equal "important" [r hget h_partial_ht perm]
+
+        # Full expiration must not serialize a 0-field hash into the RDB.
+        assert_equal 0 [r exists h_all_lp]
+        assert_equal 0 [r exists h_all_ht]
+        assert_equal 0 [r exists h_post]
+        verify_no_log_message 0 "*skipping empty key*" $loglines
+    } {} {needs:debug}
+}
+
 } ;# tags

@@ -173,7 +173,9 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     data->has_more_expired_entries = false;
     data->sampled++;
 
-    if (bgIteration_isEntryInuse(o)) return;
+    /* Skip hashes that are currently held by a background iterator or whose
+     * pre-snapshot state is still needed by an active consistent iterator. */
+    if (bgIteration_isEntryInuseOrPendingSnapshot(data->db->id, o)) return;
 
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);

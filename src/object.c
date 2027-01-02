@@ -1349,11 +1349,14 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             quicklist *ql = objectGetVal(o);
             quicklistNode *node = ql->head;
             asize += sizeof(quicklist);
-            do {
+            while (node && samples < sample_size) {
                 elesize += sizeof(quicklistNode) + zmalloc_size(node->entry);
                 samples++;
-            } while ((node = node->next) && samples < sample_size);
-            asize += (double)elesize / samples * ql->len;
+                node = node->next;
+            }
+            if (samples) {
+                asize += (double)elesize / samples * ql->len;
+            }
         } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
             asize += zmalloc_size(objectGetVal(o));
         } else {

@@ -57,6 +57,19 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
 static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
 
 
+/* Identifies a list, set, sorted set or hash with no elements. Such a key is
+ * only in the database briefly, so this supports checks to prevent problems
+ * in accessing this key. */
+int isEmptyCollection(robj *o) {
+    switch (o->type) {
+    case OBJ_LIST: return listTypeLength(o) == 0;
+    case OBJ_SET: return setTypeSize(o) == 0;
+    case OBJ_ZSET: return zsetLength(o) == 0;
+    case OBJ_HASH: return hashTypeLength(o) == 0;
+    default: return 0;
+    }
+}
+
 /* Lookup a key for read or write operations, or return NULL if the key is not
  * found in the specified DB. This function implements the functionality of
  * lookupKeyRead(), lookupKeyWrite() and their ...WithFlags() variants.
@@ -106,6 +119,9 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
             val = NULL;
         }
     }
+
+    /* Read from a module callback should treat empty collections as missing */
+    if (val && !(flags & LOOKUP_WRITE) && server.in_keyspace_notification && isEmptyCollection(val)) val = NULL;
 
     if (val) {
         /* Update the access time for the ageing algorithm.

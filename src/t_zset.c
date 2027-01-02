@@ -1237,6 +1237,7 @@ static void zaddGenericCommand(client *c, int flags) {
     /* The following vars are used in order to track what the command actually
      * did during the execution, to reply to the client and to trigger the
      * notification of keyspace change. */
+    int created = 0;   /* Whether a new zset was created. */
     int added = 0;     /* Number of new elements added. */
     int updated = 0;   /* Number of elements with updated score. */
     int processed = 0; /* Number of elements processed, may remain zero with
@@ -1314,7 +1315,7 @@ static void zaddGenericCommand(client *c, int flags) {
     if (zobj == NULL) {
         if (xx) goto reply_to_client; /* No key + XX option: nothing to do. */
         zobj = zsetTypeCreate(elements, maxelelen);
-        dbAdd(c->db, key, &zobj);
+        created = 1;
     } else {
         zsetTypeMaybeConvert(zobj, elements, maxelelen);
     }
@@ -1335,6 +1336,7 @@ static void zaddGenericCommand(client *c, int flags) {
         if (!(retflags & ZADD_OUT_NOP)) processed++;
         score = newscore;
     }
+    if (created) dbAdd(c->db, key, &zobj);
     if (!reply_err) {
         server.dirty += (added + updated);
     }

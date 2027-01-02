@@ -193,9 +193,8 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
             double score;
 
             eptr = lpSeek(zl, 0);
-            serverAssert(eptr != NULL);
-            sptr = lpNext(zl, eptr);
-            serverAssert(sptr != NULL);
+            sptr = eptr ? lpNext(zl, eptr) : NULL;
+            serverAssert(eptr == NULL || sptr != NULL);
 
             while (eptr != NULL) {
                 vstr = lpGetValue(eptr, &vlen, &vll);

@@ -66,6 +66,7 @@ typedef struct {
 /* Human-readable error messages returned to clients via callbacks. */
 #define GENERIC_PROPOSAL_REJECTION_MSG "proposal rejected by raft leader"
 #define STALE_SHARD_EPOCH_REJECTION_MSG "proposal rejected due to stale shard epoch"
+#define FORGOTTEN_MSG "This node was removed from its cluster, use CLUSTER RESET first"
 
 /* Wire-protocol tokens used in REJECT proposal between leader -> follower. */
 #define REJECT_WIRE_CONFLICT "conflict"       /* Stale shard epoch. Retry after applying the reported index. */
@@ -574,7 +575,7 @@ static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, cl
 static RaftProposalResult clusterRaftApplySetReplica(sds data, raftPreValidationInfo *prevalidation);
 static RaftProposalResult clusterRaftApplyFailover(sds data, raftPreValidationInfo *prevalidation);
 static int clusterRaftMaybeStepDown(uint64_t term);
-static void clusterRaftFinishPendingProposal(listNode *ln, const char *error);
+static void clusterRaftNotifyRemovedNodes(void);
 static void clusterRaftForgetMyself(void);
 static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidationInfo *prevalidation);
 static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only);
@@ -1064,7 +1065,10 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     clusterRaftSetPeerClusterId(sender, argv[3]);
 
     clusterRaftSendGreeting(link, "HI");
-    if (sender->flags & CLUSTER_NODE_JOINING) RAFT_STATE()->todo_notify_removed = 1;
+    if (sender->flags & CLUSTER_NODE_JOINING) {
+        RAFT_STATE()->todo_notify_removed = 1;
+        clusterRaftNotifyRemovedNodes(); /* Before we answer a MEET that follows. */
+    }
     return 1;
 }
 
@@ -1370,7 +1374,9 @@ static void clusterRaftNotifyRemovedNodes(void) {
 }
 
 /* REMOVED <term>: we were removed from our cluster while we were disconnected.
- * Do what applying our own NODE_FORGET would have done. */
+ * Do what applying our own NODE_FORGET would have done, but keep our log. The
+ * leader may have counted our ack of an entry that we don't know is committed,
+ * and a member that hasn't applied our removal may still ask for our vote. */
 static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
     if (argc < 2) return 1;
     clusterRaftState *rs = RAFT_STATE();
@@ -1381,13 +1387,6 @@ static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
 
     serverLog(LL_NOTICE, "Node %.40s says that we were removed from our cluster (term %llu).",
               link->node->name, (unsigned long long)term);
-    /* Nobody answers our proposals now, and they don't expire without peers. */
-    listIter li;
-    listNode *ln;
-    listRewind(rs->pending_proposals, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        clusterRaftFinishPendingProposal(ln, "This node was removed from its cluster, use CLUSTER RESET first");
-    }
     clusterRaftMaybeStepDown(term);
     /* A node with slots can't be removed, so if we still have slots, we have
      * also missed that they moved. */
@@ -1486,6 +1485,11 @@ static uint64_t clusterRaftAppendProposal(int type, sds data) {
  * proposal so the caller can attach its arguments, or NULL on rejection. */
 static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error)) {
     clusterRaftState *rs = RAFT_STATE();
+
+    if (clusterRaftIsForgotten()) {
+        if (callback) callback(ctx, FORGOTTEN_MSG);
+        return NULL;
+    }
 
     /* Parse type from the entry. */
     char *sp = strchr(entry, ' ');
@@ -6005,7 +6009,6 @@ static void clusterRaftForgetMyself(void) {
     myself->flags &= ~CLUSTER_NODE_FAIL;
     rs->role = RAFT_ROLE_LEARNER;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
-    memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     server.cluster->size = 0;
     rs->in_minority = 0; /* We have no leader to catch up with. */
 
@@ -6016,10 +6019,13 @@ static void clusterRaftForgetMyself(void) {
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
         listDelNode(rs->pending_meets, ln);
-        pm->callback(pm->ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        pm->callback(pm->ctx, FORGOTTEN_MSG);
         zfree(pm);
     }
     listEmpty(rs->deferred_meets);
+    /* Nobody answers our proposals now, and they don't expire without peers. */
+    listRewind(rs->pending_proposals, &li);
+    while ((ln = listNext(&li)) != NULL) clusterRaftFinishPendingProposal(ln, FORGOTTEN_MSG);
 
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
@@ -6043,11 +6049,7 @@ static void clusterRaftForgetMyself(void) {
     }
     rs->todo_update_slot_coverage = 1;
     clearCachedClusterSlotsResponse();
-    /* Entries committed after our own NODE_FORGET describe a cluster we
-     * have left. Drop them so a restart cannot apply them as a singleton. */
     rs->commit_index = rs->last_applied;
-    raftLogTruncateFrom(rs->last_applied + 1);
-    raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
     rs->todo_save_config = 1;
 }
 
@@ -6087,6 +6089,10 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
 
     if (node == myself) {
         clusterRaftForgetMyself();
+        /* Entries committed after our own NODE_FORGET describe a cluster we
+         * have left. Drop them so a restart cannot apply them as a singleton. */
+        raftLogTruncateFrom(rs->last_applied + 1);
+        raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
         goto done;
     }
 
@@ -6322,7 +6328,7 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
     struct sockaddr_storage sa;
 
     if (clusterRaftIsForgotten()) {
-        if (callback) callback(ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        if (callback) callback(ctx, FORGOTTEN_MSG);
         return;
     }
 

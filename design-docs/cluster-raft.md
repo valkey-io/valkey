@@ -471,6 +471,9 @@ that has the leader's cluster ID but isn't in its log was removed. A new
 leader first applies the entries of earlier terms, since there may be a
 NODE_JOIN among them.
 
+The node keeps its log and its vote. The leader may have counted its ack, and
+a member that hasn't applied the removal yet may still ask for its vote.
+
 ### Two singletons meeting
 
 ```

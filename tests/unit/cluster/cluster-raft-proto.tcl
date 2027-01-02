@@ -4363,8 +4363,53 @@ test "Raft proto: REMOVED is only accepted from our cluster and not from an earl
         }
         assert_equal 0 [CI 0 cluster_slots_assigned]
         assert_error "*removed from its cluster*CLUSTER RESET*" {$client read}
+        assert_error "*removed from its cluster*CLUSTER RESET*" {R 0 CLUSTER ADDSLOTS 44}
         $client close
         foreach link [list $fd $out $other_fd] {close $link}
+    }
+}
+
+test "Raft proto: a node that gets REMOVED keeps its log and vote" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self
+        set cid [CI 0 cluster_raft_cluster_id]
+        # We ack an entry and vote for the leader in term 2.
+        raft_send $fd "AE $leader 1 3 1 3 0 1\n1 SLOT_CHANGE - 0 $self 0 42"
+        raft_recv_until $fd "AE_ACK 1 1 4 *"
+        raft_send $fd "VOTE_REQ $leader 2 4 1"
+        assert_equal "VOTE 2 1" [raft_recv_until $fd "VOTE *"]
+        raft_send $fd "REMOVED 2"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "REMOVED was ignored"
+        }
+
+        # Another member asks for our vote: in the same term, without our entry
+        # and with it.
+        set id [string repeat a 40]
+        set addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat 2 40]"
+        set fd2 [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $id $addr $cid]
+        foreach {request reply} {"2 4 1" "VOTE 2 0" "3 3 1" "VOTE 3 0" "4 4 1" "VOTE 4 1"} {
+            raft_send $fd2 "VOTE_REQ $id $request"
+            assert_equal $reply [raft_recv_until $fd2 "VOTE *"]
+        }
+        foreach link [list $fd $out $fd2] {close $link}
+    }
+}
+
+test "Raft proto: a removed node that MEETs the leader gets REMOVED before WELCOME" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set out [raft_join_fake_follower [string repeat a 40] [string repeat b 40]]
+        set addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat 2 40]"
+        set fd [raft_connect 127.0.0.1 [expr {[srv 0 port] + 10000}]]
+        set hello [raft_msg "HELLO [string repeat c 40] $addr [CI 0 cluster_raft_cluster_id]"]
+        puts -nonewline $fd "$hello[raft_msg "MEET cluster"]"
+        flush $fd
+        assert_match "HI *" [raft_recv $fd]
+        assert_match "REMOVED *" [raft_recv $fd]
+        close $fd
+        close $out
     }
 }
 
@@ -4400,10 +4445,12 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
             fail "the node didn't join"
         }
 
-        # A MEET that is still pending when we are removed fails.
+        # Commands that are still pending when we are removed fail.
         set rd [valkey_deferring_client]
         $rd cluster meet 127.0.0.1 9992 19992
-        wait_for_blocked_client
+        set rd2 [valkey_deferring_client]
+        $rd2 cluster addslots 1
+        wait_for_blocked_clients_count 2
         # The leader's final AE can commit both our failure and our removal.
         raft_send $fd "AE $l_id 1 2 1 4 0 2\n1 NODE_FAIL $node_id\n1 NODE_FORGET $node_id 0"
         wait_for_condition 50 100 {
@@ -4412,8 +4459,10 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
             fail "the node wasn't removed"
         }
         assert {![cluster_has_flag [cluster_get_myself 0] fail]}
-        assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
-        $rd close
+        foreach client [list $rd $rd2] {
+            assert_error "*removed from its cluster*CLUSTER RESET*" {$client read}
+            $client close
+        }
         close $fd
 
         # Also after a restart, both ways: our MEET, and a MEET from another

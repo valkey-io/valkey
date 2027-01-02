@@ -3799,6 +3799,25 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * the AOF or the replicas from the propagation of the specified command.
  * Otherwise, by default, the command will be propagated in both channels.
  *
+ * #### Note about replication during a forkless sync:
+ *
+ * When called outside a module command (for example from a timer or callback) while a forkless
+ * full sync is running, a supported write command without keys is always replicated.  For a keyed write
+ * command, keys the replica may already have are updated by replicating the command.  Images for
+ * entries created during the iteration are deferred to the end of the callback, so a module may
+ * make several writes to a key before replicating them, in any order; the final image is
+ * serialized into the RDB stream when needed.  If a non-idempotent keyed command mixes keys
+ * already sent with keys not yet sent, the forkless sync is terminated so it retries. The sync
+ * also terminates when a command mixes keys awaiting deferred images with other keys, even
+ * for MSET, or when an unsupported command such as MOVE, COPY, MIGRATE, CLUSTER, FLUSHDB, FLUSHALL
+ * or SWAPDB is propagated.
+ * Commands that cannot be safely replayed from their raw arguments, including blocking commands,
+ * hash field-expiry commands, commands with dynamic key patterns, and commands whose normal
+ * execution rewrites relative expiration times, generated stream IDs, random choices, approximate
+ * stream trimming or floating-point results, also terminate the sync instead of risking replica
+ * divergence. Replicas sharing the same forkless socket save are disconnected and reconnect for a
+ * new sync.
+ *
  * #### Note about calling this function from a thread safe context:
  *
  * Normally when you call this function from the callback implementing a
@@ -3865,7 +3884,10 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
         aofMarkReplOffsetDiverged();
     }
 
+    bool modulePropagation = !(ctx->flags & VALKEYMODULE_CTX_COMMAND);
+    bool previousModulePropagation = bgIteration_setModulePropagation(modulePropagation);
     alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
+    bgIteration_setModulePropagation(previousModulePropagation);
 
     /* Release the argv. */
     for (j = 0; j < argc; j++) decrRefCount(argv[j]);
@@ -3891,7 +3913,10 @@ int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
 
+    bool modulePropagation = !(ctx->flags & VALKEYMODULE_CTX_COMMAND);
+    bool previousModulePropagation = bgIteration_setModulePropagation(modulePropagation);
     alsoPropagate(ctx->client->db->id, ctx->client->argv, ctx->client->argc, PROPAGATE_AOF | PROPAGATE_REPL, ctx->client->slot);
+    bgIteration_setModulePropagation(previousModulePropagation);
     server.dirty++;
     return VALKEYMODULE_OK;
 }

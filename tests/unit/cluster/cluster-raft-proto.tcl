@@ -3058,54 +3058,6 @@ test "Raft proto: no false AE_ACK success after AE bumps term" {
     }
 }
 
-test "Raft proto: NODE_FORGET resets tracking from AE_ACK" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
-        # --------------------------------------------------------------------------
-        # When we apply NODE_FORGET we need to truncate the log
-        # The first entry fills the log with some NOOP entries but does not commit
-        # The second entry commits NODE_FORGET, after which we should truncate
-        # We check to ensure that on joining, we don't ack past NODE_FORGET
-        # --------------------------------------------------------------------------
-
-        set cport [expr {[srv 0 port] + 10000}]
-        set self_id [R 0 CLUSTER MYID]
-        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
-        set l0_id [string repeat "c" 40]
-        set l0_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat f 40]"
-        set l1_id [string repeat "d" 40]
-        set l1_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat e 40]"
- 
-        # Put our NODE_JOIN and NODE_FORGET in the log but do not commit
-        set cid [CI 0 cluster_raft_cluster_id]
-        set fd0 [raft_connect_fake_node 127.0.0.1 $cport $l0_id $l0_addr $cid]
-        set entries [list \
-            "3 NODE_JOIN $self_id $self_addr learner" \
-            "3 NOOP -" \
-            "3 NODE_FORGET $self_id 0" \
-            "3 NOOP -" \
-            "3 NOOP -"]
-        raft_send $fd0 "AE $l0_id 3 0 0 0 0 5\n[join $entries \n]"
-        assert_match "AE_ACK 3 1 5 *" [raft_recv_until $fd0 "AE_ACK *"]
- 
-        # Now commit and truncate the log
-        raft_send $fd0 "AE $l0_id 3 5 3 3 0 0"
-        wait_for_condition 50 100 {
-            [CI 0 cluster_raft_log_entries] == 3
-        } else {
-            fail "NODE_FORGET did not truncate the log"
-        }
- 
-        # From another cluster, check we do not over-ack the log
-        set fd1 [raft_connect_fake_node 127.0.0.1 $cport $l1_id $l1_addr $cid]
-        raft_send $fd1 "AE $l1_id 3 0 0 0 0 0"
-        set ack [raft_recv_until $fd1 "AE_ACK 3 1 *"]
-        assert_lessthan_equal [lindex $ack 3] [CI 0 cluster_raft_log_entries]
- 
-        close $fd0
-        close $fd1
-    }
-}
-
 test "Raft proto: lagged learner is not auto-promoted" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set fake_id [string repeat "9" 40]
@@ -4369,32 +4321,48 @@ test "Raft proto: REMOVED is only accepted from our cluster and not from an earl
     }
 }
 
-test "Raft proto: a node that gets REMOVED keeps its log and vote" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
-        lassign [raft_join_fake_leader] fd out leader leader_shard self
-        set cid [CI 0 cluster_raft_cluster_id]
-        # We ack an entry and vote for the leader in term 2.
-        raft_send $fd "AE $leader 1 3 1 3 0 1\n1 SLOT_CHANGE - 0 $self 0 42"
-        raft_recv_until $fd "AE_ACK 1 1 4 *"
-        raft_send $fd "VOTE_REQ $leader 2 4 1"
-        assert_equal "VOTE 2 1" [raft_recv_until $fd "VOTE *"]
-        raft_send $fd "REMOVED 2"
-        wait_for_condition 50 100 {
-            [CI 0 cluster_known_nodes] == 1
-        } else {
-            fail "REMOVED was ignored"
-        }
+foreach {how entry} {REMOVED "NOOP -" NODE_FORGET "NODE_FORGET $self 0"} {
+    test "Raft proto: a removed node keeps its log and vote but applies nothing ($how)" {
+        start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+            lassign [raft_join_fake_leader] fd out leader leader_shard self
+            set cid [CI 0 cluster_raft_cluster_id]
+            # We ack two entries and vote for the leader in term 2.
+            raft_send $fd "AE $leader 1 3 1 3 0 2\n1 [subst $entry]\n1 SLOT_CHANGE - 0 $self 0 42"
+            raft_recv_until $fd "AE_ACK 1 1 5 *"
+            raft_send $fd "VOTE_REQ $leader 2 5 1"
+            assert_equal "VOTE 2 1" [raft_recv_until $fd "VOTE *"]
+            if {$how eq "REMOVED"} {
+                raft_send $fd "REMOVED 2"
+            } else {
+                raft_send $fd "AE $leader 2 5 1 4 0 0"
+            }
+            wait_for_condition 50 100 {
+                [CI 0 cluster_known_nodes] == 1
+            } else {
+                fail "The node didn't leave"
+            }
 
-        # Another member asks for our vote: in the same term, without our entry
-        # and with it.
-        set id [string repeat a 40]
-        set addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat 2 40]"
-        set fd2 [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $id $addr $cid]
-        foreach {request reply} {"2 4 1" "VOTE 2 0" "3 3 1" "VOTE 3 0" "4 4 1" "VOTE 4 1"} {
-            raft_send $fd2 "VOTE_REQ $id $request"
-            assert_equal $reply [raft_recv_until $fd2 "VOTE *"]
+            # Another member asks for our vote: in the same term, without our
+            # last entry and with it.
+            set id [string repeat a 40]
+            set addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat 2 40]"
+            set cport [expr {[srv 0 port] + 10000}]
+            set fd2 [raft_connect_fake_node 127.0.0.1 $cport $id $addr $cid]
+            foreach {request reply} {"2 5 1" "VOTE 2 0" "3 4 1" "VOTE 3 0" "4 5 1" "VOTE 4 1"} {
+                raft_send $fd2 "VOTE_REQ $id $request"
+                assert_equal $reply [raft_recv_until $fd2 "VOTE *"]
+            }
+
+            # It's elected and hasn't applied our removal. We still ack its
+            # entries, but ignore a snapshot that includes us.
+            set nodes "$id $addr master - 0 0 0 connected"
+            append nodes "\n$self 127.0.0.1:[srv 0 port]@$cport,,shard-id=[string repeat 5 40] master - 0 0 0 connected 42"
+            raft_send $fd2 "INSTALL_SNAPSHOT $id 4 9 4\n$nodes\n"
+            raft_send $fd2 "AE $id 4 5 1 5 0 0"
+            assert_match "AE_ACK 4 1 5 *" [raft_recv_until $fd2 "AE_ACK *"]
+            assert_equal 0 [CI 0 cluster_slots_assigned]
+            foreach link [list $fd $out $fd2] {close $link}
         }
-        foreach link [list $fd $out $fd2] {close $link}
     }
 }
 

@@ -1374,9 +1374,7 @@ static void clusterRaftNotifyRemovedNodes(void) {
 }
 
 /* REMOVED <term>: we were removed from our cluster while we were disconnected.
- * Do what applying our own NODE_FORGET would have done, but keep our log. The
- * leader may have counted our ack of an entry that we don't know is committed,
- * and a member that hasn't applied our removal may still ask for our vote. */
+ * Do what applying our own NODE_FORGET would have done. */
 static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
     if (argc < 2) return 1;
     clusterRaftState *rs = RAFT_STATE();
@@ -1391,10 +1389,8 @@ static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
     /* A node with slots can't be removed, so if we still have slots, we have
      * also missed that they moved. */
     clusterDelNodeSlots(myself);
-    clusterRaftForgetMyself();
     clusterRaftOnSlotOwnershipApplied();
-    /* The entries left in our log are never applied, so don't wait for them. */
-    rs->slot_change_pending = 0;
+    clusterRaftForgetMyself();
     freeClusterLink(link); /* Unbound by clusterRaftForgetMyself(). */
     return 0;
 }
@@ -2745,7 +2741,8 @@ static void raftApplyCommitted(void) {
         }
         rs->last_applied++;
         rs->snapshot_term = e->term;
-        raftLogApply(e);
+        /* After we're removed, we only keep the log for our acks and our vote. */
+        if (!clusterRaftIsForgotten()) raftLogApply(e);
     }
     clusterRaftCompleteUnchangedProposals();
 }
@@ -3224,6 +3221,9 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         rs->todo_send_ae_ack = 1;
         return 1;
     }
+
+    /* The sender hasn't applied our removal yet. Don't become a member again. */
+    if (clusterRaftIsForgotten()) return 1;
 
     /* Check all node lines before changing any state. If one is invalid, a
      * node appears twice, or the sender isn't included, reject the snapshot.
@@ -6003,7 +6003,10 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
     return RAFT_RESULT_OK;
 }
 
-/* Become a learner and drop all peers so we do not campaign or HELLO back. */
+/* Become a learner and drop all peers so we do not campaign or HELLO back.
+ * Keep the log and our vote. The leader may have counted our ack of an entry
+ * that we don't know is committed, and a member that hasn't applied our removal
+ * may still ask for our vote. */
 static void clusterRaftForgetMyself(void) {
     clusterRaftState *rs = RAFT_STATE();
 
@@ -6012,7 +6015,8 @@ static void clusterRaftForgetMyself(void) {
     rs->role = RAFT_ROLE_LEARNER;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
     server.cluster->size = 0;
-    rs->in_minority = 0; /* We have no leader to catch up with. */
+    rs->in_minority = 0;         /* We have no leader to catch up with. */
+    rs->slot_change_pending = 0; /* We don't apply the entries left in our log. */
 
     /* A MEET sent before we were removed can't join us to any cluster now. */
     listIter li;
@@ -6091,10 +6095,6 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
 
     if (node == myself) {
         clusterRaftForgetMyself();
-        /* Entries committed after our own NODE_FORGET describe a cluster we
-         * have left. Drop them so a restart cannot apply them as a singleton. */
-        raftLogTruncateFrom(rs->last_applied + 1);
-        raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
         goto done;
     }
 

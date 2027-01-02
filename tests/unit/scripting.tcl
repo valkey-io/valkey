@@ -3372,4 +3372,39 @@ start_server {tags {"scripting"}} {
        assert_equal {} [r get foo]
        r config set maxmemory 0
     }
+
+    test "Lua string comparison handles embedded NULs and unequal collated segment lengths" {
+        # Basic embedded-NUL relational ordering (<, <=, >, >=, table.sort)
+        assert_equal {1 1 0 0 1 0} [r eval {
+            local b2i = function(b) return b and 1 or 0 end
+            local a = "abc\0def"
+            local b = "abc\0ghi"
+            local c = "abc"
+            local t = {b, a, c}
+            table.sort(t)
+            return {
+                b2i(c < a),
+                b2i(a < b),
+                b2i(b < a),
+                b2i(a <= c),
+                b2i(t[1] == c and t[2] == a and t[3] == b),
+                b2i(a > b)
+            }
+        } 0]
+
+        # Multi-byte UTF-8 sequences that may collate equal despite different byte lengths
+        # (e.g. U+0438 U+0306 (4 bytes) followed by NUL vs U+0439 (2 bytes) under UTF-8 LC_COLLATE)
+        set saved_locale [lindex [r config get locale-collate] 1]
+        catch {r config set locale-collate en_US.UTF-8}
+        set cmp_res [r eval {
+            local l = string.rep('\208\184\204\134', 256) .. '\0tail'
+            local s = string.rep('\208\185', 256)
+            local t = {l, s}
+            table.sort(t)
+            return {(l < s) and 1 or 0, (s <= l) and 1 or 0, #t}
+        } 0]
+        r config set locale-collate $saved_locale
+        assert_equal 1 [expr {[lindex $cmp_res 0] + [lindex $cmp_res 1]}]
+        assert_equal 2 [lindex $cmp_res 2]
+    }
 }

@@ -436,6 +436,59 @@ start_server {tags {"dump"}} {
             $second config set requirepass foobar2
             catch {r -1 migrate $second_host $second_port list $db 5000 AUTH foobar} err
             assert_match {*WRONGPASS*} $err
+
+            # The wrong password must not let RESTORE replace the value on the target.
+            r -1 lpush list e
+            catch {r -1 migrate $second_host $second_port list $db 5000 replace AUTH foobar} err
+            assert_match {*WRONGPASS*} $err
+            assert {[$second lrange list 0 -1] eq {d c b a}}
+        }
+    } {} {external:skip}
+
+    test {MIGRATE does not write the key when the target rejects SELECT} {
+        set first [srv 0 client]
+        r mset key1 v1 key2 v2
+        start_server {tags {"repl"}} {
+            set second [srv 0 client]
+            set second_host [srv 0 host]
+            set second_port [srv 0 port]
+
+            catch {r -1 migrate $second_host $second_port key1 16 5000} e
+            assert_match {*DB index is out of range*} $e
+            catch {r -1 migrate $second_host $second_port "" 16 5000 keys key1 key2} e
+            assert_match {*DB index is out of range*} $e
+            assert {[$first exists key1] == 1}
+            assert {[$first exists key2] == 1}
+            assert_no_match {*keys=*} [$second info keyspace]
+        }
+    } {} {external:skip}
+
+    test {MIGRATE does not write the key when the target rejects AUTH} {
+        set first [srv 0 client]
+        r set key NEW
+        r set key2 v2
+        start_server {tags {"repl"}} {
+            set second [srv 0 client]
+            set second_host [srv 0 host]
+            set second_port [srv 0 port]
+            $second set key OLD
+
+            catch {r -1 migrate $second_host $second_port key $db 5000 replace auth nope} e
+            assert_match {*without any password configured*} $e
+            assert {[$second get key] eq {OLD}}
+
+            # Both replies have to be read, or the next MIGRATE reads the SELECT reply.
+            catch {r -1 migrate $second_host $second_port key 16 5000 replace auth nope} e
+            assert_match {*without any password configured*} $e
+            assert {[r -1 migrate $second_host $second_port key $db 5000 replace] eq {OK}}
+            assert {[$second get key] eq {NEW}}
+
+            # SELECT 1 ran even though AUTH was rejected, so $db has to be selected again.
+            catch {r -1 migrate $second_host $second_port key2 1 5000 auth nope} e
+            assert_match {*without any password configured*} $e
+            assert_no_match {*db1:*} [$second info keyspace]
+            assert {[r -1 migrate $second_host $second_port key2 $db 5000] eq {OK}}
+            assert {[$second get key2] eq {v2}}
         }
     } {} {external:skip}
 

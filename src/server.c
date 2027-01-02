@@ -34,6 +34,7 @@
 #include "server.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
+#include "fbtree_item.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
@@ -649,30 +650,17 @@ hashtableType setHashtableType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = dictSdsDestructor};
 
-/* Zset hashtable callbacks for fbtree backend.
- * Stored entries are packed [8B score][element]. Lookup keys are plain sds
- * marked via zsetMarkLookupKey. The callbacks extract the element portion
- * based on whether the key is marked (plain sds) or unmarked (packed item). */
-
-#define FBTREE_SCORE_SIZE 8
+/* Zset hashtable callbacks (the member table of a btree zset and the temporary
+ * tables of ZUNIONSTORE and ZRANDMEMBER). Stored entries are ordered-index
+ * record handles: the key [8B score][element] is preceded by a header whose
+ * low 3 bits are 5 or 7 (fbtree_item.h). Lookup keys are plain sds (types
+ * 0-4). The type bits of s[-1] tell the two apart. */
 
 static const char *zsetExtractElement(const void *key, size_t *len) {
     const_sds s = (const_sds)key;
-    if (zsetIsLookupKey(s)) {
-        /* Plain sds lookup key — use as-is.
-         * For SDS_TYPE_5 keys that were marked, sdslen is broken (type bits
-         * were overwritten), so read length directly from the flags byte. */
-        unsigned char flags = s[-1];
-        if ((flags & SDS_TYPE_MASK) == ZSET_LOOKUP_TYPE5_MARKER) {
-            *len = flags >> SDS_TYPE_BITS;
-        } else {
-            *len = sdslen(s);
-        }
-        return (const char *)s;
-    }
-    /* Packed fbtree item — skip 8-byte score prefix */
-    *len = sdslen(s) - FBTREE_SCORE_SIZE;
-    return (const char *)s + FBTREE_SCORE_SIZE;
+    if (fbtreeItemIsStored(s)) return fbtreeItemMember(s, len);
+    *len = sdslen(s);
+    return (const char *)s;
 }
 
 static uint64_t zsetHashFunction(const void *key) {

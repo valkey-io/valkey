@@ -3499,10 +3499,9 @@ start_server {config "minimal.conf" tags {"zset" "external:skip"} overrides {io-
     }
 
     test "Zset nested prefetch - short members are looked up safely" {
-        # The zset hashtable stores packed [score][element] items, so a plain sds
-        # lookup key must be marked before the hash/compare callbacks read it.
-        # An unmarked key takes the packed path (sdslen - 8), which underflows for
-        # members shorter than the 8 byte score prefix.
+        # Members shorter than the 8 byte score prefix: the lookup key is a plain
+        # sds and the stored records carry their own header, so neither side
+        # reads the other's layout.
         foreach m {a bb ccc dddd eeeee ffffff ggggggg} {
             r zadd shortzset [string length $m] $m
         }
@@ -4280,7 +4279,10 @@ start_server {tags {"zset" "needs:debug" "external:skip"} overrides {save ""}} {
         assert_equal [r zcard z1{t}] [r zcard z2{t}]
         set leaves1 [zset_leaves z1{t}]
         set leaves2 [zset_leaves z2{t}]
-        assert_lessthan [expr {abs($leaves1 - $leaves2)}] 8
+        # Leaves shrink one by one and bottom nodes re-pack only
+        # below 40% of the largest leaf, so the two histories converge more
+        # slowly (16 leaves of about 350 measured).
+        assert_lessthan [expr {abs($leaves1 - $leaves2)}] 32
         assert_lessthan $leaves1 [expr {$leaves - 32}]
     } {} {needs:debug needs:local-process}
 }

@@ -339,12 +339,11 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
             statsRecordCount(lpLength(objectGetVal(o)), stats);
         } else if (o->encoding == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
+            OrderedIndexIterator iter;
+            orderedIndexInitIterator(&iter, zs->oi);
 
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                OrderedIndexItem *node = next;
+            OrderedIndexItem *node;
+            while ((node = orderedIndexNext(&iter)) != NULL) {
                 size_t eleLen = 0;
                 const char *ele;
                 size_t ele_len;
@@ -355,8 +354,7 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
                 eleLen += ele_len + strlen(buf);
                 statsRecordElementSize(eleLen, 1, stats);
             }
-            hashtableCleanupIterator(&iter);
-            statsRecordCount(hashtableSize(zs->ht), stats);
+            statsRecordCount(orderedIndexLength(zs->oi), stats);
         } else {
             serverPanic("Unknown sorted set encoding");
         }

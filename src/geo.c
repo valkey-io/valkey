@@ -947,19 +947,10 @@ static void geohashReplyWithHashtable(client *c, hashtable *ht, robj **members, 
     while (count) {
         size_t batch = count > GEO_FIND_BATCH_SIZE ? GEO_FIND_BATCH_SIZE : count;
 
-        /* Arguments may share an SDS; mark and unmark each string only once. */
-        for (size_t i = 0; i < batch; i++) {
-            sds member = objectGetVal(members[i]);
-            if (!zsetIsLookupKey(member)) zsetMarkLookupKey(member);
-            keys[i] = member;
-        }
+        /* A plain sds is a valid lookup key for the zset hashtable callbacks. */
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(members[i]);
 
         uint32_t result = hashtableFindBatch(ht, (int)batch, keys, found_entries);
-
-        for (size_t i = 0; i < batch; i++) {
-            sds member = objectGetVal(members[i]);
-            if (zsetIsLookupKey(member)) zsetUnmarkLookupKey(member);
-        }
 
         for (size_t i = 0; i < batch; i++) {
             if ((result >> i) & 1) {
@@ -1024,19 +1015,10 @@ static void geoposReplyWithHashtable(client *c, hashtable *ht, robj **members, s
     while (count) {
         size_t batch = count > GEO_FIND_BATCH_SIZE ? GEO_FIND_BATCH_SIZE : count;
 
-        /* Arguments may share an SDS; mark and unmark each string only once. */
-        for (size_t i = 0; i < batch; i++) {
-            sds member = objectGetVal(members[i]);
-            if (!zsetIsLookupKey(member)) zsetMarkLookupKey(member);
-            keys[i] = member;
-        }
+        /* A plain sds is a valid lookup key for the zset hashtable callbacks. */
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(members[i]);
 
         uint32_t result = hashtableFindBatch(ht, (int)batch, keys, found_entries);
-
-        for (size_t i = 0; i < batch; i++) {
-            sds member = objectGetVal(members[i]);
-            if (zsetIsLookupKey(member)) zsetUnmarkLookupKey(member);
-        }
 
         for (size_t i = 0; i < batch; i++) {
             if ((result >> i) & 1) {

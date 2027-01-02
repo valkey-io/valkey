@@ -576,53 +576,23 @@ run_solo {defrag} {
             set rd [valkey_deferring_client]
             set chan [string repeat A 100]
 
-            # https://github.com/valkey-io/valkey/issues/1774
-            # NOTE - pubsub defrag isn't working properly.  This wasn't caught before the
-            #  test refactor.  This commented out code should work.  Instead, is substituted
-            # code which verifies that defrag doesn't break the pubsub, but defrag efficacy
-            # is not verified.
-            # perform_defrag_test $title {
-            #     for {set j 0} {$j < $n} {incr j} {
-            #         set channel $chan$j
-            #         $rd subscribe $channel
-            #         $rd read ; # Discard subscribe replies
-            #         $rd ssubscribe $channel
-            #         $rd read ; # Discard ssubscribe replies
-            #     }
-            # } fragment {
-            #     for {set j 0} {$j < $n} {incr j 2} {
-            #         set channel $chan$j
-            #         $rd unsubscribe $channel
-            #         $rd read
-            #         $rd sunsubscribe $channel
-            #         $rd read
-            #     }
-            # }
-            # --- BEGIN TEMPORARY CODE ---
-            log_frag "test start (pubsub)"
-            for {set j 0} {$j < $n} {incr j} {
-                set channel $chan$j
-                $rd subscribe $channel
-                $rd read ; # Discard subscribe replies
-                $rd ssubscribe $channel
-                $rd read ; # Discard ssubscribe replies
+            perform_defrag_test $title populate {
+                for {set j 0} {$j < $n} {incr j} {
+                    set channel $chan$j
+                    $rd subscribe $channel
+                    $rd read ; # Discard subscribe replies
+                    $rd ssubscribe $channel
+                    $rd read ; # Discard ssubscribe replies
+                }
+            } fragment {
+                for {set j 0} {$j < $n} {incr j 2} {
+                    set channel $chan$j
+                    $rd unsubscribe $channel
+                    $rd read
+                    $rd sunsubscribe $channel
+                    $rd read
+                }
             }
-            log_frag "after adding data"
-            for {set j 0} {$j < $n} {incr j 2} {
-                set channel $chan$j
-                $rd unsubscribe $channel
-                $rd read
-                $rd sunsubscribe $channel
-                $rd read
-            }
-            log_frag "after fragmenting data"
-            # run defrag for a limited time without validating efficacy
-            r config set activedefrag yes
-            after 30000
-            r config set activedefrag no
-            log_frag "after 30 seconds of defrag"
-            after 120
-            # --- END TEMPORARY CODE ---
 
             # now validate that the remaining channels still work
             for {set j 1} {$j < $n} {incr j 2} {
@@ -641,6 +611,85 @@ run_solo {defrag} {
         }
     }
 
+    proc test_pubsub_patterns {type} {
+        set title "Active Defrag pubsub patterns: $type"
+        test $title {
+            set n 200000
+            set rd [valkey_deferring_client]
+            set pat [string repeat P 100]
+
+            perform_defrag_test $title populate {
+                for {set j 0} {$j < $n} {incr j} {
+                    $rd psubscribe $pat$j
+                    $rd read ; # Discard psubscribe replies
+                }
+            } fragment {
+                for {set j 0} {$j < $n} {incr j 2} {
+                    $rd punsubscribe $pat$j
+                    $rd read
+                }
+            }
+
+            # PUBLISH scans every pattern linearly, so only verify a spread sample.
+            for {set j 1} {$j < $n} {incr j 2000} {
+                set pattern $pat$j
+                r publish $pattern "hello$j"
+                assert_equal [list pmessage $pattern $pattern "hello$j"] [$rd read]
+                $rd punsubscribe $pattern
+                $rd read
+            }
+            $rd close
+        }
+    }
+
+    proc test_pubsub_multisub {type} {
+        set title "Active Defrag pubsub multi-subscriber set: $type"
+        test $title {
+            test_config_set r active-defrag-threshold-lower 0
+            test_config_set r active-defrag-ignore-bytes 1
+            test_config_set r active-defrag-cycle-min 25
+            test_config_set r active-defrag-cycle-max 75
+            test_config_set r active-defrag-max-scan-fields 16
+
+            set chan [string repeat M 100]
+            set sch [string repeat S 100]
+            set pat [string repeat Q 100]
+            set clients {}
+            for {set i 0} {$i < 48} {incr i} {
+                set rd [valkey_deferring_client]
+                $rd subscribe $chan
+                $rd read
+                $rd ssubscribe $sch
+                $rd read
+                $rd psubscribe $pat
+                $rd read
+                lappend clients $rd
+            }
+
+            set log_from [count_log_lines 0]
+            test_config_set r activedefrag yes
+            wait_for_defrag_cycles $log_from 2
+            r config set activedefrag no
+
+            assert_equal [list $chan 48] [r pubsub numsub $chan]
+            assert_equal [list $sch 48] [r pubsub shardnumsub $sch]
+            assert_equal 48 [r publish $chan hello]
+            foreach rd $clients {
+                assert_equal [list message $chan hello] [$rd read]
+            }
+            assert_equal 48 [r spublish $sch shello]
+            foreach rd $clients {
+                assert_equal [list smessage $sch shello] [$rd read]
+            }
+            assert_equal 48 [r publish $pat phello]
+            foreach rd $clients {
+                assert_equal [list pmessage $pat $pat phello] [$rd read]
+            }
+            foreach rd $clients {
+                $rd close
+            }
+        }
+    }
 
     # CLIENT LIST line of the client named "stalled", or empty if it is gone.
     proc stalled_client_info {} {
@@ -822,6 +871,8 @@ run_solo {defrag} {
     lappend tests [list test_big_zset_fixed_score standalone $std_overrides]
     lappend tests [list test_stream standalone $std_overrides]
     lappend tests [list test_pubsub standalone $std_overrides]
+    lappend tests [list test_pubsub_patterns standalone $std_overrides]
+    lappend tests [list test_pubsub_multisub standalone $std_overrides]
     lappend tests [list test_pubsub_pending_reply standalone $std_overrides]
     lappend tests [list test_tracking_table standalone $std_overrides]
     lappend tests [list test_defrag_later_type_change standalone $std_overrides]
@@ -835,6 +886,8 @@ run_solo {defrag} {
     lappend tests [list test_big_zset_fixed_score cluster $std_overrides]
     lappend tests [list test_stream cluster $std_overrides]
     lappend tests [list test_pubsub cluster $std_overrides]
+    lappend tests [list test_pubsub_patterns cluster $std_overrides]
+    lappend tests [list test_pubsub_multisub cluster $std_overrides]
     lappend tests [list test_tracking_table cluster $std_overrides]
     lappend tests [list test_defrag_later_type_change cluster $std_overrides]
 

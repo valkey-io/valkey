@@ -543,7 +543,7 @@ reliability of live resharding:
 
     CLUSTER SETSLOT slot [MIGRATING|IMPORTING|NODE] node-id [TIMEOUT timeout]
 
-The `timeout` is specified in seconds, where a value of 0 indicates an indefinite wait time.
+The `timeout` is specified in milliseconds, where a value of 0 indicates an indefinite wait time.
 
 Replicating the slot information and ensuring acknowledgement from health replicas significantly reduces
 the likelihood of losing replication states if the primary fails after executing the command.

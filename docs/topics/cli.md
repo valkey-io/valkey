@@ -25,10 +25,12 @@ This topic covers the different aspects of `valkey-cli`, starting from the simpl
 ## Options
 
 **`-h`** _hostname_
-: Server hostname (default: `$VALKEYCLI_HOST` if set, otherwise 127.0.0.1).
+: Server hostname (default: 127.0.0.1).
+  Since Valkey 9.2, the default can be set with the `VALKEYCLI_HOST` environment variable.
 
 **`-p`** _port_
-: Server port (default: `$VALKEYCLI_PORT` if set, otherwise 6379).
+: Server port (default: 6379).
+  Since Valkey 9.2, the default can be set with the `VALKEYCLI_PORT` environment variable.
 
 **`-t`** _timeout_
 : Server connection timeout in seconds (decimals allowed).

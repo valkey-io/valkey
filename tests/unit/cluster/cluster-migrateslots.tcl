@@ -3735,37 +3735,6 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         R 0 flushall
     }
 
-    test "Slot export snapshot that cannot fork during a forkless BGSAVE leaves the source able to migrate again" {
-        # A forkless BGSAVE has no child process, so the export does not wait
-        # for it, but serverFork() still refuses to fork while it runs. The
-        # export then takes its fork-failure path.
-        R 1 debug populate 100 {fk} 10
-        # Hold 'bgsave' (1s * 100 = 100s) until the fork fails.
-        # It is released after fork failure us confirmed.
-        R 1 config set rdb-key-save-delay 1000000
-        R 1 bgsave
-        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
-        assert_equal forkless [getInfoProperty [R 1 info persistence] rdb_current_bgsave_type]
-
-        set loglines [count_log_lines -1]
-        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-        set jobname [get_job_name 1 16383]
-        wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork: Operation already in progress*"} $loglines 100 100
-        wait_for_migration_field 1 $jobname state failed
-        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
-
-        # Release the save.
-        R 1 config set rdb-key-save-delay 0
-        waitForBgsave [Rn 1]
-
-        # The failed attempt must not leave snapshot pipe state behind: the
-        # next export asserts that none is set when it starts.
-        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-        wait_for_migration 0 16383
-        assert_equal PONG [R 1 ping]
-        R 1 flushall
-    }
-
     test "Slot migration target disconnect during snapshot does not busy-spin event loop" {
         # Pick a slot owned by node 1 (no replica) and populate keys so the
         # snapshot child stays alive long enough to disconnect the target.
@@ -3817,5 +3786,33 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         if {$delta >= 10000} {
             fail "Event loop busy-spun after slot migration target disconnect ($delta cycles)"
         }
+    }
+}
+
+# Reserved for this test only: it changes the process limits of a running server.
+start_cluster 2 0 {tags {logreqres:skip external:skip cluster}} {
+    test "Slot export snapshot fork failure leaves the source able to migrate again" {
+        # Root is exempt from the process limit used to make fork() fail.
+        if {$::tcl_platform(os) ne "Linux" || [exec id -u] == 0 || [auto_execok prlimit] eq ""} {
+            skip "Requires Linux, a non-root user and prlimit"
+        }
+        set node0_id [R 0 CLUSTER MYID]
+        set pid [srv -1 pid]
+        set nproc [string trim [exec env LC_ALL=C prlimit --pid $pid --nproc --noheadings --output SOFT]]
+        # Only lower the soft limit, so that it can be raised again.
+        exec prlimit --pid $pid --nproc=0:
+        test_defer [list catch [list exec prlimit --pid $pid --nproc=$nproc:]]
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 1 16383]
+        wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork:*"} $loglines 100 100
+        wait_for_migration_field 1 $jobname state failed
+        wait_for_migration_field 0 $jobname state failed
+        exec prlimit --pid $pid --nproc=$nproc:
+
+        # The next export asserts that no snapshot pipe state is left behind.
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
     }
 }

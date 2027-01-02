@@ -338,12 +338,12 @@ gtest_discover_tests(valkey-unit-gtests)
 
 # Add custom test target using gtest-parallel
 add_custom_target(test-unit
-    COMMAND sh -c "TEST_ARGS=''; WORKER_ARGS=''; \
+    COMMAND sh -c "TEST_ARGS=''; \
         [ -n \"$accurate\" ] && TEST_ARGS=\"$TEST_ARGS --accurate\"; \
-        [ -n \"$large_memory\" ] && TEST_ARGS=\"$TEST_ARGS --large-memory\" && WORKER_ARGS='--workers 1'; \
+        [ -n \"$large_memory\" ] && TEST_ARGS=\"$TEST_ARGS --large-memory\"; \
         [ -n \"$valgrind\" ] && TEST_ARGS=\"$TEST_ARGS --valgrind\"; \
         [ -n \"$seed\" ] && TEST_ARGS=\"$TEST_ARGS --seed $seed\"; \
-        python3 ${CMAKE_SOURCE_DIR}/deps/gtest-parallel/gtest_parallel.py $<TARGET_FILE:valkey-unit-gtests> $WORKER_ARGS --timeout_per_test 300 --gtest_filter=\"$UNIT_TEST_PATTERN\"* -- $TEST_ARGS"
+        python3 ${CMAKE_CURRENT_SOURCE_DIR}/run-unit-tests.py $<TARGET_FILE:valkey-unit-gtests> --timeout_per_test 300 --gtest_filter=\"$UNIT_TEST_PATTERN\"* -- $TEST_ARGS"
     DEPENDS valkey-unit-gtests
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMENT "Running tests with gtest-parallel"

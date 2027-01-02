@@ -153,3 +153,52 @@ start_cluster 3 1 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 client unpause
     }
 }
+
+start_cluster 3 0 {tags {external:skip cluster}} {
+    test "A slot claimed again by its owner rejects a stale claim" {
+        set node0_id [R 0 CLUSTER MYID]
+        set node1_id [R 1 CLUSTER MYID]
+        set node0_slots [dict get [cluster_get_node_by_id 2 $node0_id] slots]
+
+        # Node 1 will claim slot 0 with a lower epoch than its owner, node 0.
+        R 0 CLUSTER BUMPEPOCH
+        assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
+
+        # Node 0 stops claiming slot 0: node 2 keeps the slot bound to node 0
+        # and marks it as not claimed by its owner.
+        set loglines [count_log_lines -2]
+        assert_equal "OK" [R 0 CLUSTER DELSLOTS 0]
+        wait_for_log_messages -2 [list "*Mismatch in topology information for sender node $node0_id*"] $loglines 1000 50
+
+        # Node 0 claims the slot again. Node 2 drops its links with node 0, so
+        # the PONG it logs from node 0 after that, at debug level, was built
+        # after the slot was claimed again.
+        assert_equal "OK" [R 0 CLUSTER ADDSLOTS 0]
+        test_config_set {R 2} loglevel debug
+        assert_equal "OK" [R 2 DEBUG CLUSTERLINK KILL ALL $node0_id]
+        set loglines [count_log_lines -2]
+        wait_for_log_messages -2 [list "*pong packet received from: $node0_id*"] $loglines 1000 50
+
+        # Node 0 is paused so that only node 1's claim can change the owner of
+        # the slot on node 2. Node 1 drops the packets it receives, so it keeps
+        # its claim, and reconnects to node 2 to announce it.
+        pause_process [srv 0 pid]
+        set loglines [count_log_lines -2]
+        test_defer_fail {
+            R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -1
+            R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0
+        }
+        assert_equal "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+        assert_equal "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+        assert_equal "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id]
+        assert_equal "OK" [R 1 DEBUG CLUSTERLINK KILL TO [R 2 CLUSTER MYID]]
+        wait_for_log_messages -2 [list "*Mismatch in topology information for sender node $node1_id*"] $loglines 1000 50
+        assert_equal $node0_slots [dict get [cluster_get_node_by_id 2 $node0_id] slots]
+
+        # Node 1 gives the slot back once it hears the other nodes again.
+        assert_equal "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -1]
+        assert_equal "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0]
+        resume_process [srv 0 pid]
+        wait_for_cluster_propagation
+    }
+}

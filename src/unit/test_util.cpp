@@ -7,7 +7,6 @@
 #include "generated_wrappers.hpp"
 
 #include <climits>
-#include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -16,6 +15,7 @@ extern "C" {
 #include "config.h"
 #include "fmacros.h"
 #include "util.h"
+#include "zmalloc.h"
 
 extern bool valgrind;
 }
@@ -519,32 +519,29 @@ TEST_F(UtilTest, TestStringmatchlen) {
 TEST_F(UtilTest, TestStringmatchlenStarBoundary) {
     /* Non-NUL-terminated 1-byte heap buffer containing '*': previously read
      * pattern[1] past the end of the allocation. */
-    char *pat1 = static_cast<char *>(std::malloc(1));
-    ASSERT_NE(pat1, nullptr);
+    char *pat1 = (char *)zmalloc(1);
     pat1[0] = '*';
-    ASSERT_EQ(stringmatchlen(pat1, 1, "abc", 3, 0), 1);
-    ASSERT_EQ(stringmatchlen(pat1, 1, "a", 1, 0), 1);
-    std::free(pat1);
+    EXPECT_EQ(stringmatchlen(pat1, 1, "abc", 3, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat1, 1, "a", 1, 0), 1);
+    zfree(pat1);
 
     /* 2-byte heap buffer containing "**" called with patternLen == 1:
      * previously consumed the out-of-slice second '*', underflowed
      * patternLen to SIZE_MAX on recursion, and read past the buffer. */
-    char *pat2 = static_cast<char *>(std::malloc(2));
-    ASSERT_NE(pat2, nullptr);
+    char *pat2 = (char *)zmalloc(2);
     pat2[0] = '*';
     pat2[1] = '*';
-    ASSERT_EQ(stringmatchlen(pat2, 1, "abc", 3, 0), 1);
-    ASSERT_EQ(stringmatchlen(pat2, 2, "abc", 3, 0), 1);
-    std::free(pat2);
+    EXPECT_EQ(stringmatchlen(pat2, 1, "abc", 3, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat2, 2, "abc", 3, 0), 1);
+    zfree(pat2);
 
     /* Prefix followed by trailing '*' slice with an adjacent '*' byte. */
-    char *pat3 = static_cast<char *>(std::malloc(3));
-    ASSERT_NE(pat3, nullptr);
+    char *pat3 = (char *)zmalloc(3);
     pat3[0] = 'a';
     pat3[1] = '*';
     pat3[2] = '*';
-    ASSERT_EQ(stringmatchlen(pat3, 2, "ab", 2, 0), 1);
-    ASSERT_EQ(stringmatchlen(pat3, 2, "a", 1, 0), 1);
-    ASSERT_EQ(stringmatchlen(pat3, 3, "ab", 2, 0), 1);
-    std::free(pat3);
+    EXPECT_EQ(stringmatchlen(pat3, 2, "ab", 2, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat3, 2, "a", 1, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat3, 3, "ab", 2, 0), 1);
+    zfree(pat3);
 }

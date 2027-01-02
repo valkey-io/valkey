@@ -1256,28 +1256,39 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
     return 1;
 }
 
-/* This is the core of raxFree(): performs a depth-first scan of the
- * tree and releases all the nodes found. */
-void raxRecursiveFree(rax *rax, raxNode *n, void (*free_callback)(void *)) {
-    debugnode("free traversing", n);
-    int numchildren = n->iscompr ? 1 : n->size;
-    raxNode **cp = raxNodeLastChildPtr(n);
-    while (numchildren--) {
-        raxNode *child;
-        memcpy(&child, cp, sizeof(child));
-        raxRecursiveFree(rax, child, free_callback);
-        cp--;
+/* This is the core of raxFree(): visits every node once and releases it.
+ *
+ * The tree is one level deeper for every key that is a prefix of a longer key,
+ * so its depth can be as large as the number of keys, and clients choose the
+ * keys of some trees (path hash paths, stream group and consumer names). The
+ * pending nodes are therefore kept in a heap allocated stack: calling this
+ * function once per level would overflow the stack of the calling thread. */
+static void raxFreeNodes(rax *rax, void (*free_callback)(void *)) {
+    raxStack pending;
+    raxStackInit(&pending);
+    raxNode *n = rax->head;
+    while (n != NULL) {
+        debugnode("free node", n);
+        int numchildren = n->iscompr ? 1 : n->size;
+        raxNode **cp = raxNodeFirstChildPtr(n);
+        for (int i = 0; i < numchildren; i++) {
+            raxNode *child;
+            memcpy(&child, cp + i, sizeof(child));
+            int pushed = raxStackPush(&pending, child);
+            assert(pushed);
+        }
+        if (free_callback && n->iskey && !n->isnull) free_callback(raxGetData(n));
+        rax_free(n);
+        rax->numnodes--;
+        n = raxStackPop(&pending);
     }
-    debugnode("free depth-first", n);
-    if (free_callback && n->iskey && !n->isnull) free_callback(raxGetData(n));
-    rax_free(n);
-    rax->numnodes--;
+    raxStackFree(&pending);
 }
 
 /* Free a whole radix tree, calling the specified callback in order to
  * free the auxiliary data. */
 void raxFreeWithCallback(rax *rax, void (*free_callback)(void *)) {
-    raxRecursiveFree(rax, rax->head, free_callback);
+    raxFreeNodes(rax, free_callback);
     assert(rax->numnodes == 0);
     rax_free(rax);
 }

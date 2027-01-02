@@ -384,7 +384,7 @@ void delKeysNotOwnedByMyself(list *slot_ranges) {
         slotRange *range = ln->value;
         for (int i = range->start_slot; i <= range->end_slot; i++) {
             if (server.cluster->slots[i] != server.cluster->myself) {
-                delKeysInSlot(i, 1, true, false);
+                delKeysInSlot(i, 1, true, false, true);
             }
         }
     }
@@ -1228,9 +1228,9 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
      * unit (cron, beforeSleep).
      *
      * The import can finish from cron or beforeSleep while writes are paused,
-     * e.g. a failed import right after delKeysInSlot() propagated its DELs.
-     * The FINISH only settles slot ownership for replicas, like those DELs, so
-     * it gets the same exemption in propagateNow(). */
+     * e.g. a failed import right after delKeysInSlot() propagated its CLUSTER
+     * FLUSHSLOT. The FINISH only settles slot ownership for replicas, like that
+     * FLUSHSLOT, so it gets the same exemption in propagateNow(). */
     server.server_del_keys_in_slot = 1;
     enterExecutionUnit(1, 0);
     alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);

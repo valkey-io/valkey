@@ -35,6 +35,7 @@
 #include <string.h>
 #include <strings.h>
 #include <assert.h>
+#include <errno.h>
 
 /* We need to store events to be able to test and see what we got, and we can't
  * store them in the key-space since that would mess up rdb loading (duplicates)
@@ -325,9 +326,15 @@ void keyInfoCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, vo
     }
     if (size_command != NULL) {
         ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, size_command, "s", key);
-        assert(reply != NULL);
-        assert(ValkeyModule_ValueLength(kp) == (size_t) ValkeyModule_CallReplyInteger(reply));
-        ValkeyModule_FreeCallReply(reply);
+        if (reply == NULL && errno == EPERM) {
+            /* The key is removed because this node lost its slot, so commands
+             * on it are refused. The OpenKey above already checked that the
+             * key is still in the keyspace. */
+        } else {
+            assert(reply != NULL);
+            assert(ValkeyModule_ValueLength(kp) == (size_t) ValkeyModule_CallReplyInteger(reply));
+            ValkeyModule_FreeCallReply(reply);
+        }
     }
 
     /* Now use the key object we got from the callback for various validations. */

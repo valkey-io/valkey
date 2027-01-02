@@ -181,7 +181,8 @@ bool replyBlockingSignalFlushedDb(int async) {
 long long replyBlockingPublishHoldOffset(void) {
     if (!isPrimaryReplyBlockingEnabled() || server.reply_blocking.in_post_commit_task_execution) return -1;
     if (server.execution_nesting > 1 || server.also_propagate.numops > 0 || hasPendingUncommittedData()) return LLONG_MAX;
-    if (server.reply_blocking.previous_acked_offset < server.primary_repl_offset) return server.primary_repl_offset;
+    long long write_off = replyBlockingCurrentWriteOffset();
+    if (server.reply_blocking.previous_acked_offset < write_off) return write_off;
     return -1;
 }
 
@@ -265,7 +266,7 @@ void certifyPendingDeferredTasks(void) {
         while ((ln = listNext(&li))) {
             taskWaitingAck *task = listNodeValue(ln);
             serverAssert(task->offset == 0);
-            task->offset = server.primary_repl_offset;
+            task->offset = replyBlockingCurrentWriteOffset();
         }
         listJoin(server.reply_blocking.tasks_waiting_ack[i], &local);
     }

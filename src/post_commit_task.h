@@ -40,7 +40,7 @@ bool hasPendingDeferredTasks(void);
 
 /* Move pending tasks (registered during command execution before the
  * replication offset was known) to the official tasks list, setting
- * their offset to server.primary_repl_offset. */
+ * their offset to replyBlockingCurrentWriteOffset(). */
 void certifyPendingDeferredTasks(void);
 
 /* Custom processing whenever a key gets modified. Invoked from signalModifiedKey().

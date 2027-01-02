@@ -4526,6 +4526,7 @@ void commandProcessed(client *c) {
      * applied to the state: this quantity, and its corresponding
      * part of the replication stream, will be propagated to the
      * sub-replicas and to the replication backlog. */
+    bool slot_import_stream_fed = false;
     if (isReplicatedClient(c)) {
         long long applied = c->repl_data->reploff - prev_offset;
         if (applied) {
@@ -4535,17 +4536,24 @@ void commandProcessed(client *c) {
                  * of the client is the one the proxied stream ends in. */
                 replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
                 c->repl_data->repl_applied_dbid = c->db->id;
+                slot_import_stream_fed = true;
             } else {
                 replicationFeedStreamFromPrimaryStream(stream, applied);
             }
             c->repl_data->repl_applied += applied;
         }
     }
-    /* The imported writes are now covered by primary_repl_offset: stamp what
+    /* The imported writes are now covered by primary_repl_offset: record the
+     * data write only when this command actually propagated to the AOF
+     * (skipping non-data control frames like CLUSTER SYNCSLOTS ACK even when a
+     * concurrent bgIteration or module job is active), and stamp what
      * postExecutionUnitOperations() deferred for the import. Not gated on the
      * current config: a pending stamp is settled even if the feature was
      * turned off meanwhile. A no-op when nothing is pending. */
-    if (c->slot_migration_job && server.execution_nesting == 0) replyBlockingStampSlotImport();
+    if (c->slot_migration_job && server.execution_nesting == 0) {
+        if (slot_import_stream_fed && replyBlockingConsumeSlotImportAofWrite()) replyBlockingRecordDataWrite();
+        replyBlockingStampSlotImport();
+    }
 }
 
 /* This function calls processCommand(), but also performs a few sub tasks

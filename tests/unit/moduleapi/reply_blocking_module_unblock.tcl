@@ -124,9 +124,15 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
         $b close
     }
 
-    test "VM_BlockClientOnKeys reply is released once the write is durable" {
+    test "VM_BlockClientOnKeys holds both the reply and the client's own keyspace notification until durable" {
+        test_config_set r notify-keyspace-events Kd
         r del fslk2
         set b [valkey_deferring_client]
+        $b hello 3
+        $b read
+        set db [expr {$::singledb ? 0 : 9}]
+        set channel __keyspace@${db}__:fslk2
+        subscribe $b [list $channel]
         $b fsl.bpop fslk2 0
         wait_for_blocked_clients_count 1
         r debug reply-blocking-pause aof
@@ -138,9 +144,13 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
             r debug reply-blocking-resume aof
             fail "the FSL.BPOP reply was not held"
         }
+        # The callback replies before publishing. The hold must cover both.
+        set b_seen [pending_bytes $b]
         r debug reply-blocking-resume aof
+        assert_equal "" $b_seen
         assert_equal OK [$a read]
         assert_equal 7 [$b read]
+        assert_equal [list message $channel fsl.bpop] [$b read]
         $a close
         $b close
     }

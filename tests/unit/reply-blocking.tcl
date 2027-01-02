@@ -2481,6 +2481,41 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal "\$-1\r\n" [rb_raw_reply $rd]
     }
 
+    test "A RESP3 subscriber that triggers eviction gets the notifications once the eviction is durable" {
+        rb_prepare {
+            set limit [expr {[s used_memory] + 500000}]
+            r setrange victim 999999 x
+        }
+        test_defer {r del victim trigger}
+        test_defer_fail {r DEBUG reply-blocking-resume aof}
+        test_config_set r notify-keyspace-events KEe
+        test_config_set r maxmemory-policy allkeys-random
+        test_defer [list r config set maxmemory [lindex [r config get maxmemory] 1]]
+        set c [valkey_deferring_client]
+        test_defer {$c close}
+        $c hello 3
+        $c read
+        set db [expr {$::singledb ? 0 : 9}]
+        set keyspace __keyspace@${db}__:victim
+        set keyevent __keyevent@${db}__:evicted
+        subscribe $c [list $keyspace $keyevent]
+
+        # Pipeline the limit change and SET so the subscriber evicts the only
+        # key before another client or the eviction timer can run.
+        $c write "[format_command config set maxmemory $limit][format_command set trigger v]"
+        $c flush
+        assert_equal OK [$c read]
+        rb_assert_held $c 1
+
+        # Release the eviction while the following SET is still held.
+        r DEBUG reply-blocking-ack aof [expr {[s master_repl_offset] - 1}]
+        assert_equal [list [list message $keyevent victim] [list message $keyspace evicted]] \
+            [lsort [list [$c read] [$c read]]]
+        assert_equal "" [rb_raw_reply $c 50]
+        rb_resume
+        assert_equal OK [$c read]
+    }
+
     test "HMGET of a lazily expired field and a dirty field is held" {
         rb_prepare {
             r debug set-active-expire 0

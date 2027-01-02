@@ -210,6 +210,7 @@ int bpop_reply_callback(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     /* I'm lazy so i'll replicate a potentially blocking command, it shouldn't block in this flow. */
     ValkeyModule_ReplicateVerbatim(ctx);
+    ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, "fsl.bpop", keyname);
     return VALKEYMODULE_OK;
 }
 

@@ -3201,18 +3201,14 @@ int VM_StringAppendBuffer(ValkeyModuleCtx *ctx, ValkeyModuleString *str, const c
  *
  * This operation is *not thread safe* and should only be called when
  * no concurrent access to the string is guaranteed. Using it for an argv
- * string in a module command before the string is potentially available
- * to other threads is generally safe.
+ * string in a module command before the string has been used in a reply,
+ * retained, or exposed to other threads is generally safe.
  *
- * Currently, the server may also automatically trim retained strings when a
- * module command returns. However, doing this explicitly should still be
- * a preferred option:
- *
- * 1. Future versions of the server may abandon auto-trimming.
- * 2. Auto-trimming as currently implemented is *not thread safe*.
- *    A background thread manipulating a recently retained string may end up
- *    in a race condition with the auto-trim, which could result with
- *    data corruption.
+ * Currently, the server also automatically trims unshared (refcount == 1)
+ * argv strings before invoking the module command. However, calling this
+ * explicitly when trimming smaller values or newly constructed strings
+ * remains useful, as future versions of the server may change or abandon
+ * auto-trimming.
  */
 void VM_TrimStringAllocation(ValkeyModuleString *str) {
     if (!str) return;

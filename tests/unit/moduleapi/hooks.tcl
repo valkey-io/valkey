@@ -7,6 +7,22 @@ tags "modules" {
             assert {[r hooks.event_count persistence-syncaof-start] == 1}
         }
 
+        test {Test RM_IsSubEventSupported} {
+            # Every subevent of an event is supported, up to the last one.
+            assert_equal 1 [r hooks.is_subevent_supported persistence 0]
+            assert_equal 1 [r hooks.is_subevent_supported persistence 5]
+            assert_equal 0 [r hooks.is_subevent_supported persistence 6]
+            assert_equal 1 [r hooks.is_subevent_supported replica-change 1]
+            assert_equal 0 [r hooks.is_subevent_supported replica-change 2]
+            assert_equal 1 [r hooks.is_subevent_supported atomic-slot-migration 0]
+            assert_equal 1 [r hooks.is_subevent_supported atomic-slot-migration 5]
+            assert_equal 0 [r hooks.is_subevent_supported atomic-slot-migration 6]
+
+            # A subevent is unsigned: -1 is the largest value, not a small one.
+            assert_equal 0 [r hooks.is_subevent_supported persistence -1]
+            assert_equal 0 [r hooks.is_subevent_supported atomic-slot-migration -1]
+        }
+
         test {Test clients connection / disconnection hooks} {
             for {set j 0} {$j < 2} {incr j} {
                 set rd1 [valkey_deferring_client]

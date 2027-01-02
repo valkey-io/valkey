@@ -3373,3 +3373,178 @@ start_server {tags {"scripting"}} {
        r config set maxmemory 0
     }
 }
+
+start_server {tags {"scripting external:skip"} overrides {lua-enable-insecure-api yes}} {
+    test {cjson.encode survives __gc disabling encode_keep_buffer} {
+        set s [string repeat x 500]
+        assert_equal "\"$s\"" [r eval {
+            local s = string.rep("x", 500)
+            local done, ran = false, false
+            cjson.encode_keep_buffer(true)
+            collectgarbage("collect")
+            local b = newproxy(true)
+            getmetatable(b).__gc = function()
+                ran = true
+                cjson.encode_keep_buffer(false)
+            end
+            local a = newproxy(true)
+            getmetatable(a).__gc = function() done = true end
+            a, b = nil, nil
+            local old_mul = collectgarbage("setstepmul", 1)
+            local steps = 0
+            while not done and steps < 10000 do
+                collectgarbage("step", 0)
+                steps = steps + 1
+            end
+            collectgarbage("restart")
+            assert(done and not ran)
+            local out = cjson.encode(s)
+            local ran_in_encode = ran
+            collectgarbage("setstepmul", old_mul)
+            cjson.encode_keep_buffer(true)
+            assert(ran_in_encode)
+            return out
+        } 0]
+        assert_equal PONG [r ping]
+    }
+
+    test {cjson.encode survives __gc re-entrantly calling cjson.encode} {
+        set s [string repeat y 500]
+        assert_equal "\"$s\"" [r eval {
+            local s = string.rep("y", 500)
+            local done, ran = false, false
+            local inner = nil
+            cjson.encode_keep_buffer(true)
+            collectgarbage("collect")
+            local b = newproxy(true)
+            getmetatable(b).__gc = function()
+                ran = true
+                inner = cjson.encode({reentrant = true})
+            end
+            local a = newproxy(true)
+            getmetatable(a).__gc = function() done = true end
+            a, b = nil, nil
+            local old_mul = collectgarbage("setstepmul", 1)
+            local steps = 0
+            while not done and steps < 10000 do
+                collectgarbage("step", 0)
+                steps = steps + 1
+            end
+            collectgarbage("restart")
+            assert(done and not ran)
+            local out = cjson.encode(s)
+            local ran_in_encode = ran
+            collectgarbage("setstepmul", old_mul)
+            assert(ran_in_encode and inner == "{\"reentrant\":true}")
+            return out
+        } 0]
+        assert_equal PONG [r ping]
+    }
+
+    test {cjson.encode with keep_buffer off survives __gc enabling keep_buffer} {
+        set s [string repeat z 500]
+        assert_equal "\"$s\"" [r eval {
+            local s = string.rep("z", 500)
+            local done, ran = false, false
+            cjson.encode_keep_buffer(false)
+            collectgarbage("collect")
+            local b = newproxy(true)
+            getmetatable(b).__gc = function()
+                ran = true
+                cjson.encode_keep_buffer(true)
+            end
+            local a = newproxy(true)
+            getmetatable(a).__gc = function() done = true end
+            a, b = nil, nil
+            local old_mul = collectgarbage("setstepmul", 1)
+            local steps = 0
+            while not done and steps < 10000 do
+                collectgarbage("step", 0)
+                steps = steps + 1
+            end
+            collectgarbage("restart")
+            assert(done and not ran)
+            local out = cjson.encode(s)
+            local ran_in_encode = ran
+            collectgarbage("setstepmul", old_mul)
+            assert(ran_in_encode)
+            return out
+        } 0]
+        assert_equal PONG [r ping]
+    }
+
+    test {cjson.encode restores keep_buffer after type and max_depth exceptions} {
+        set s [string repeat w 500]
+        assert_equal "\"$s\"" [r eval {
+            local s = string.rep("w", 500)
+            cjson.encode_keep_buffer(true)
+            local old_depth = cjson.encode_max_depth()
+            cjson.encode_max_depth(2)
+            local ok_type, err_type = pcall(function() return cjson.encode(function() end) end)
+            local ok_depth, err_depth = pcall(function() return cjson.encode({{{1}}}) end)
+            assert(not ok_type and string.find(tostring(err_type), "user_script:", 1, true) and string.find(tostring(err_type), "Cannot serialise function:", 1, true))
+            assert(not ok_depth and string.find(tostring(err_depth), "user_script:", 1, true) and string.find(tostring(err_depth), "Cannot serialise, excessive nesting", 1, true))
+            local done, ran = false, false
+            collectgarbage("collect")
+            local b = newproxy(true)
+            getmetatable(b).__gc = function()
+                ran = true
+                local ok_r1 = pcall(cjson.encode, function() end)
+                local ok_r2 = pcall(cjson.encode, {{{1}}})
+                assert(not ok_r1 and not ok_r2)
+            end
+            local a = newproxy(true)
+            getmetatable(a).__gc = function() done = true end
+            a, b = nil, nil
+            local old_mul = collectgarbage("setstepmul", 1)
+            local steps = 0
+            while not done and steps < 10000 do
+                collectgarbage("step", 0)
+                steps = steps + 1
+            end
+            collectgarbage("restart")
+            assert(done and not ran)
+            local out = cjson.encode(s)
+            local ran_in_encode = ran
+            collectgarbage("setstepmul", old_mul)
+            cjson.encode_max_depth(old_depth)
+            assert(ran_in_encode)
+            return out
+        } 0]
+        assert_equal PONG [r ping]
+    }
+
+    test {cjson.encode releases buffer when __gc finalizer throws an error} {
+        set s [string repeat v 500]
+        assert_equal "\"$s\"" [r eval {
+            local s = string.rep("v", 500)
+            cjson.encode_keep_buffer(true)
+            local old_mul = collectgarbage("setstepmul", 1)
+            for i = 1, 10 do
+                local done, ran = false, false
+                collectgarbage("collect")
+                local b = newproxy(true)
+                getmetatable(b).__gc = function()
+                    ran = true
+                    error("gc boom")
+                end
+                local a = newproxy(true)
+                getmetatable(a).__gc = function() done = true end
+                a, b = nil, nil
+                collectgarbage("setstepmul", 1)
+                local steps = 0
+                while not done and steps < 10000 do
+                    collectgarbage("step", 0)
+                    steps = steps + 1
+                end
+                collectgarbage("restart")
+                assert(done and not ran)
+                local ok, err = pcall(cjson.encode, s)
+                assert(ran and not ok and string.find(tostring(err), "gc boom", 1, true))
+            end
+            collectgarbage("setstepmul", old_mul)
+            return cjson.encode(s)
+        } 0]
+        assert_equal PONG [r ping]
+    }
+}

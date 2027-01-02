@@ -3486,6 +3486,38 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
     }
 }
 
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes auto-aof-rewrite-percentage 0}} {
+    test "A forced flush during a hung offloaded AOF write still honors the hard aof-offload-write-timeout" {
+        # Disable timeouts while setting up the in-flight offload so serverCron()
+        # cannot fire before the forced flush enters aofDrainBioFsync().
+        r config set aof-offload-write-timeout {0 0}
+        # The next offloaded write takes 10s, like a hung disk.
+        r debug aof-flush-sleep 10000000
+        set w [valkey_deferring_client]
+        set f [valkey_deferring_client]
+        $w set hang:forced v
+        # Confirm the write is offloaded and in flight (main thread still serves INFO).
+        wait_for_condition 100 20 {
+            [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms] > 0
+        } else {
+            fail "the write was not offloaded in flight"
+        }
+        # Enable the hard timeout and force a synchronous AOF drain in one atomic
+        # CONFIG SET: without the watchdog in aofDrainBioFsync(), the main thread
+        # never returns to serverCron() and stalls for the full 10s sleep.
+        $f config set aof-offload-write-timeout {100 1000} appendonly no
+        wait_for_log_messages 0 {"*Can't persist AOF for fsync policy 'always': the offloaded write has been hung for * ms*Exiting*"} 0 100 50
+        # The log line comes before exit(); sanitizer builds take a while to exit.
+        wait_for_condition 100 50 {
+            ![process_is_alive [srv 0 pid]]
+        } else {
+            fail "the server did not exit"
+        }
+        catch {$w close}
+        catch {$f close}
+    }
+}
+
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]

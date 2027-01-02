@@ -38,6 +38,7 @@ static void initTestEnv(void) {
         server.logfile = test_logfile;
     }
     server.bio_aof_offload_enabled = 1;
+    monotonicInit();
 }
 
 /* Minimal reply-blocking initialization for tests. */
@@ -1567,6 +1568,200 @@ TEST_F(ReplyBlockingEnableFlushTest, EnablingAppendfsyncAlwaysSyncsEverysecData)
     EXPECT_LE(server.reply_blocking.previous_acked_offset, getAofDurableOffset());
 }
 
+/* ===================== Offloaded AOF watchdog and buffer lifetime ===================== */
+
+static monotime aof_fake_monotonic_us = 0;
+
+static monotime fakeAofMonotonicUs(void) {
+    return aof_fake_monotonic_us;
+}
+
+static int countLogSubstring(const char *path, const char *needle) {
+    FILE *fp = fopen(path, "r");
+    if (fp == nullptr) return 0;
+    char buf[16384];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    int count = 0;
+    size_t needle_len = strlen(needle);
+    const char *p = buf;
+    while ((p = strstr(p, needle)) != nullptr) {
+        count++;
+        p += needle_len;
+    }
+    return count;
+}
+
+/* The offloaded-write watchdog measures monotonic time, not the wall clock:
+ * wall-clock jumps or rollbacks must neither trigger a soft timeout early nor
+ * skew the elapsed milliseconds, and elapsed time is never negative. */
+TEST(AofOffloadWatchdogTest, UsesMonotonicClockAcrossWallClockJumps) {
+    monotonicInit();
+    monotime (*saved_get_monotonic_us)(void) = getMonotonicUs;
+    int old_state = __atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE);
+    monotime old_start = server.aof_bio_flush_start;
+    int old_timed_out = server.aof_bio_flush_timed_out;
+    long long old_soft = server.aof_offload_soft_timeout;
+    long long old_hard = server.aof_offload_hard_timeout;
+    long long old_timeouts = server.stat_aof_offload_flush_timeouts;
+    mstime_t old_mstime = server.mstime;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+
+    char logpath[512];
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(logpath, sizeof(logpath), "%s/rb-aof-watchdog-%d.log", tmpdir ? tmpdir : "/tmp", (int)getpid());
+    unlink(logpath);
+
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+    server.aof_offload_soft_timeout = 100;
+    server.aof_offload_hard_timeout = 0; /* hard-timeout exit is covered in its own forked test */
+    server.aof_bio_flush_timed_out = 0;
+    server.stat_aof_offload_flush_timeouts = 0;
+    __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, __ATOMIC_RELEASE);
+
+    aof_fake_monotonic_us = 1000000; /* arbitrary monotonic origin, far from epoch ms */
+    getMonotonicUs = fakeAofMonotonicUs;
+
+    EXPECT_EQ(aofOffloadFlushInFlightMs(), 0);
+
+    elapsedStart(&server.aof_bio_flush_start);
+    __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, __ATOMIC_RELEASE);
+    server.mstime = 1700000000000LL;
+
+    /* Wall clock jumps forward one hour, monotonic advances 50 ms: below soft timeout. */
+    aof_fake_monotonic_us += 50000;
+    server.mstime += 3600000;
+    EXPECT_EQ(aofOffloadFlushInFlightMs(), 50);
+    aofOffloadFlushCheckStuck();
+    EXPECT_EQ(server.aof_bio_flush_timed_out, 0);
+    EXPECT_EQ(server.stat_aof_offload_flush_timeouts, 0);
+    EXPECT_EQ(countLogSubstring(logpath, "Offloaded AOF write has been in flight"), 0);
+
+    /* At exactly the soft timeout (100 ms) it has not passed the limit yet, even
+     * though the wall clock moved backwards. */
+    aof_fake_monotonic_us += 50000;
+    server.mstime = 1;
+    EXPECT_EQ(aofOffloadFlushInFlightMs(), 100);
+    aofOffloadFlushCheckStuck();
+    EXPECT_EQ(server.aof_bio_flush_timed_out, 0);
+    EXPECT_EQ(server.stat_aof_offload_flush_timeouts, 0);
+
+    /* Past soft timeout on the monotonic clock: logged and counted once with the
+     * monotonic elapsed ms, unaffected by wall-clock jumps. */
+    aof_fake_monotonic_us += 50000;
+    server.mstime = 9999999999999LL;
+    EXPECT_EQ(aofOffloadFlushInFlightMs(), 150);
+    aofOffloadFlushCheckStuck();
+    EXPECT_EQ(server.aof_bio_flush_timed_out, 1);
+    EXPECT_EQ(server.stat_aof_offload_flush_timeouts, 1);
+    EXPECT_EQ(countLogSubstring(logpath, "Offloaded AOF write has been in flight for 150 ms"), 1);
+    EXPECT_EQ(countLogSubstring(logpath, "Offloaded AOF write has been in flight"), 1);
+
+    aof_fake_monotonic_us += 50000;
+    server.mstime = 0; /* large wall-clock rollback */
+    long long in_flight_ms = aofOffloadFlushInFlightMs();
+    EXPECT_GE(in_flight_ms, 0);
+    EXPECT_EQ(in_flight_ms, 200);
+    aofOffloadFlushCheckStuck();
+    EXPECT_EQ(server.stat_aof_offload_flush_timeouts, 1);
+    EXPECT_EQ(countLogSubstring(logpath, "Offloaded AOF write has been in flight"), 1);
+
+    /* Once PENDING ends, in-flight time is 0 and nothing more is counted. */
+    __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, __ATOMIC_RELEASE);
+    EXPECT_EQ(aofOffloadFlushInFlightMs(), 0);
+    aofOffloadFlushCheckStuck();
+    EXPECT_EQ(server.stat_aof_offload_flush_timeouts, 1);
+
+    getMonotonicUs = saved_get_monotonic_us;
+    __atomic_store_n(&server.aof_bio_flush_state, old_state, __ATOMIC_RELEASE);
+    server.aof_bio_flush_start = old_start;
+    server.aof_bio_flush_timed_out = old_timed_out;
+    server.aof_offload_soft_timeout = old_soft;
+    server.aof_offload_hard_timeout = old_hard;
+    server.stat_aof_offload_flush_timeouts = old_timeouts;
+    server.mstime = old_mstime;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+    unlink(logpath);
+}
+
+/* A forced flush (flushAppendOnlyFile(1)) waits for the BIO queue to drain on a
+ * main thread that cannot run serverCron(); it must still enforce
+ * aof-offload-write-timeout instead of hanging forever on a stuck offload. */
+TEST_F(ReplyBlockingEnableFlushTest, ForcedFlushHonorsOffloadHardTimeout) {
+    bioDrainWorker(BIO_AOF_FSYNC);
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        /* Backstop so a regression to an unchecked drain fails via SIGALRM instead
+         * of hanging the test runner until the harness timeout. */
+        alarm(5);
+        server.verbosity = LL_NOTHING;
+        server.aof_flush_sleep = 10000000; /* 10s simulated slow disk on the offload */
+        server.aof_offload_soft_timeout = 10;
+        server.aof_offload_hard_timeout = 50;
+
+        /* Clear any pending sync-next-flush flag so the next write offloads. */
+        flushAppendOnlyFile(0);
+
+        const char *payload = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+        server.aof_buf = sdscat(server.aof_buf, payload);
+        flushAppendOnlyFile(0);
+        /* In a forked child the BIO worker threads do not run, so the submitted
+         * job never completes: an indefinitely hung offload. */
+        if (!aofIOFlushInProgress() || bioPendingJobsOfType(BIO_AOF_FSYNC) == 0) _exit(42);
+
+        flushAppendOnlyFile(1);
+        _exit(43); /* reached only if the drain returned without hard-timeout exit */
+    }
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status)) << "child did not exit by itself (status=" << status << ")";
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+}
+
+/* The BIO worker must free the offloaded sds before publishing AOF_BIO_FLUSH_DONE,
+ * so that observing DONE already observes the buffer's memory freed. */
+TEST_F(ReplyBlockingEnableFlushTest, OffloadBufferFreedBeforeDoneIsPublished) {
+    /* Clear any pending sync-next-flush flag so the write below offloads. */
+    flushAppendOnlyFile(0);
+
+    size_t mem_before = zmalloc_used_memory();
+    char block[4096];
+    memset(block, 'x', sizeof(block));
+    for (int i = 0; i < 256; i++) server.aof_buf = sdscatlen(server.aof_buf, block, sizeof(block));
+    ASSERT_EQ(sdslen(server.aof_buf), (size_t)(1024 * 1024));
+    size_t buf_alloc = sdsAllocSize(server.aof_buf);
+
+    flushAppendOnlyFile(0);
+    int submitted_state = __atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE);
+    ASSERT_TRUE(submitted_state == AOF_BIO_FLUSH_PENDING || submitted_state == AOF_BIO_FLUSH_DONE)
+        << "the write was not offloaded (state=" << submitted_state << ")";
+
+    /* Spin on DONE without reaping (no processAofBioFlushResult / no event loop). */
+    monotime spin_start;
+    elapsedStart(&spin_start);
+    while (__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE) != AOF_BIO_FLUSH_DONE) {
+        if (elapsedMs(spin_start) > 5000ULL) break;
+    }
+    ASSERT_EQ(__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE), AOF_BIO_FLUSH_DONE);
+
+    /* The fresh sdsempty() for aof_buf and the not-yet-freed bio job take only a few
+     * hundred bytes, far below half of the 1 MiB buffer. */
+    size_t mem_at_done = zmalloc_used_memory();
+    EXPECT_LT(mem_at_done, mem_before + buf_alloc / 2);
+
+    /* Reap normally: flushAppendOnlyFile() runs processAofBioFlushResult() first. */
+    flushAppendOnlyFile(0);
+    EXPECT_EQ(__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE), AOF_BIO_FLUSH_IDLE);
+    EXPECT_EQ(server.aof_bio_flush_buf_alloc, (size_t)0);
+}
+
 /* ===================== Function store written by a module unit ===================== */
 
 /* A module timer (or keyspace-notification callback, or a thread-safe context
@@ -1590,7 +1785,6 @@ TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
     pthread_t old_main_thread = server.main_thread_id;
     server.clients = listCreate();
     server.main_thread_id = pthread_self();
-    monotonicInit(); /* blockLastResponseIfExist() starts the blocked-reply timer */
 
     struct serverCommand function_parent = {};
     function_parent.declared_name = (char *)"function";
@@ -1688,15 +1882,7 @@ TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
  * (RM_BlockClient, module.c), so listPopRangeAndReplyWithKey() leaves the reply
  * in c->deferred_reply. The reply contains the popped
  * element, so it must not reach the client before the LPOP's offset is durable. */
-class CobDeferredReplyBoundaryTest : public FullReplyBlockingTest {
-  protected:
-    void SetUp() override {
-        FullReplyBlockingTest::SetUp();
-        /* A held response starts its latency timer (initCmdMetrics); the server
-         * calls monotonicInit() at startup. */
-        monotonicInit();
-    }
-};
+class CobDeferredReplyBoundaryTest : public FullReplyBlockingTest {};
 
 static void appendDeferredReplyBlock(client *c, const char *s) {
     size_t len = strlen(s);

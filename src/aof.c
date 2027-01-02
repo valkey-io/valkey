@@ -1764,7 +1764,7 @@ int aofIOFlushInProgress(void) {
 
 /* How long the in-flight offloaded AOF write has taken, in ms, or 0. */
 long long aofOffloadFlushInFlightMs(void) {
-    return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
+    return aofIOFlushInProgress() ? (long long)elapsedMs(server.aof_bio_flush_start) : 0;
 }
 
 /* Called from serverCron(). The node keeps answering while an offloaded write
@@ -1793,6 +1793,17 @@ void aofOffloadFlushCheckStuck(void) {
     }
 }
 
+/* Like bioDrainWorker(BIO_AOF_FSYNC), but keeps running the offloaded-flush watchdog
+ * while waiting: a forced caller blocks serverCron(), so without this check a hung
+ * offloaded write would never reach its hard timeout. Drain until the job counter
+ * hits zero, not just until PENDING clears, so the worker is completely done. */
+void aofDrainBioFsync(void) {
+    while (bioPendingJobsOfType(BIO_AOF_FSYNC) > 0) {
+        aofOffloadFlushCheckStuck();
+        usleep(100);
+    }
+}
+
 /* Make the next flushAppendOnlyFile() write and fsync on the main thread, as
  * stock appendfsync always does, so replies queued before reply blocking was
  * on (which carry no boundary) are not sent before their data is on disk. */
@@ -1804,7 +1815,7 @@ static void processAofBioFlushResult(void) {
     int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
     if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
         serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms.",
-                  (long long)(mstime() - server.aof_bio_flush_start));
+                  (long long)elapsedMs(server.aof_bio_flush_start));
         server.aof_bio_flush_timed_out = 0;
     }
     if (state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) server.aof_bio_flush_buf_alloc = 0;
@@ -1888,9 +1899,9 @@ static int tryOffloadAofFlushToBio(void) {
 
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
-    atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
-    server.aof_bio_flush_start = mstime();
+    elapsedStart(&server.aof_bio_flush_start);
     server.aof_bio_flush_timed_out = 0;
+    atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
 
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
@@ -1932,8 +1943,7 @@ void flushAppendOnlyFile(int force) {
 
         /* Forced callers (shutdown, CONFIG appendonly no, AOF rewrite) need the
          * data on disk now, so drain the bio worker synchronously. */
-        bioDrainWorker(BIO_AOF_FSYNC);
-        processAofBioFlushResult();
+        aofDrainBioFsync();
     }
     /* The worker may have finished (DONE or ERR) after the reap above saw
      * PENDING and before aofIOFlushInProgress() saw it done. Reap it now:

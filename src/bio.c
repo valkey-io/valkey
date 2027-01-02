@@ -321,6 +321,11 @@ static void bioProcessAofFlushOffload(bio_job *job) {
         err = errno;
     }
 
+    /* Release the buffer before publishing DONE/ERR so zmalloc accounting has
+     * already dropped it when the main thread clears aof_bio_flush_buf_alloc.
+     * Both len and err were captured above. */
+    sdsfree(buf);
+
     if (err) {
         /* On a short write, tell the main thread how much reached the file,
          * so it can truncate the partial block (0 when nothing did, or
@@ -335,7 +340,6 @@ static void bioProcessAofFlushOffload(bio_job *job) {
         atomic_store_explicit(&server.aof_bio_flush_checksum, hdr->checksum, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, memory_order_release);
     }
-    sdsfree(buf);
     if (write(server.aof_pipe[1], "x", 1) == -1) { /* best-effort wakeup */
     }
 }

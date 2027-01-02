@@ -630,7 +630,8 @@ run_solo {defrag} {
                 }
             }
 
-            for {set j 1} {$j < $n} {incr j 2} {
+            # PUBLISH scans every pattern linearly, so only verify a spread sample.
+            for {set j 1} {$j < $n} {incr j 2000} {
                 set pattern $pat$j
                 r publish $pattern "hello$j"
                 assert_equal [list pmessage $pattern $pattern "hello$j"] [$rd read]
@@ -641,6 +642,54 @@ run_solo {defrag} {
         }
     }
 
+    proc test_pubsub_multisub {type} {
+        set title "Active Defrag pubsub multi-subscriber set: $type"
+        test $title {
+            test_config_set r active-defrag-threshold-lower 0
+            test_config_set r active-defrag-ignore-bytes 1
+            test_config_set r active-defrag-cycle-min 25
+            test_config_set r active-defrag-cycle-max 75
+            test_config_set r active-defrag-max-scan-fields 16
+
+            set chan [string repeat M 100]
+            set sch [string repeat S 100]
+            set pat [string repeat Q 100]
+            set clients {}
+            for {set i 0} {$i < 48} {incr i} {
+                set rd [valkey_deferring_client]
+                $rd subscribe $chan
+                $rd read
+                $rd ssubscribe $sch
+                $rd read
+                $rd psubscribe $pat
+                $rd read
+                lappend clients $rd
+            }
+
+            set log_from [count_log_lines 0]
+            test_config_set r activedefrag yes
+            wait_for_defrag_cycles $log_from 2
+            r config set activedefrag no
+
+            assert_equal [list $chan 48] [r pubsub numsub $chan]
+            assert_equal [list $sch 48] [r pubsub shardnumsub $sch]
+            assert_equal 48 [r publish $chan hello]
+            foreach rd $clients {
+                assert_equal [list message $chan hello] [$rd read]
+            }
+            assert_equal 48 [r spublish $sch shello]
+            foreach rd $clients {
+                assert_equal [list smessage $sch shello] [$rd read]
+            }
+            assert_equal 48 [r publish $pat phello]
+            foreach rd $clients {
+                assert_equal [list pmessage $pat $pat phello] [$rd read]
+            }
+            foreach rd $clients {
+                $rd close
+            }
+        }
+    }
 
     # CLIENT LIST line of the client named "stalled", or empty if it is gone.
     proc stalled_client_info {} {
@@ -823,6 +872,7 @@ run_solo {defrag} {
     lappend tests [list test_stream standalone $std_overrides]
     lappend tests [list test_pubsub standalone $std_overrides]
     lappend tests [list test_pubsub_patterns standalone $std_overrides]
+    lappend tests [list test_pubsub_multisub standalone $std_overrides]
     lappend tests [list test_pubsub_pending_reply standalone $std_overrides]
     lappend tests [list test_tracking_table standalone $std_overrides]
     lappend tests [list test_defrag_later_type_change standalone $std_overrides]
@@ -837,6 +887,7 @@ run_solo {defrag} {
     lappend tests [list test_stream cluster $std_overrides]
     lappend tests [list test_pubsub cluster $std_overrides]
     lappend tests [list test_pubsub_patterns cluster $std_overrides]
+    lappend tests [list test_pubsub_multisub cluster $std_overrides]
     lappend tests [list test_tracking_table cluster $std_overrides]
     lappend tests [list test_defrag_later_type_change cluster $std_overrides]
 

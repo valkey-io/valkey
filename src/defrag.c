@@ -146,9 +146,19 @@ typedef struct {
 typedef struct {
     kvstoreIterState kvstate;
     getClientChannelsFn getPubSubChannels;
+    monotime endtime;
 } defragPubSubCtx;
 static_assert(offsetof(defragPubSubCtx, kvstate) == 0, "defragStageKvstoreHelper requires this");
 
+typedef struct {
+    sds key;
+    int slot;
+    unsigned long cursor;
+} defragPubsubPendingItem;
+
+/* Owned channel/pattern names waiting for subscriber-set overflow bucket
+ * defragmentation to resume on a later tick. */
+static list *pubsub_pending;
 
 /* When scanning a main kvstore, large elements are queued for later handling rather than
  * causing a large latency spike while processing a hash table bucket.  This list is only used
@@ -733,27 +743,142 @@ static void dbKeysScanCallback(void *privdata, void *elemref) {
     server.stat_active_defrag_scanned++;
 }
 
+static void defragPubsubPendingFreeItem(void *ptr) {
+    defragPubsubPendingItem *item = ptr;
+    sdsfree(item->key);
+    zfree(item);
+}
+
+static void defragPubsubPendingReset(void) {
+    if (pubsub_pending) {
+        listRelease(pubsub_pending);
+        pubsub_pending = NULL;
+    }
+}
+
+static void defragPubsubEnqueuePending(sds key, int slot, unsigned long cursor) {
+    if (!pubsub_pending) {
+        pubsub_pending = listCreate();
+        listSetFreeMethod(pubsub_pending, defragPubsubPendingFreeItem);
+    }
+    defragPubsubPendingItem *item = zmalloc(sizeof(*item));
+    item->key = sdsdup(key);
+    item->slot = slot;
+    item->cursor = cursor;
+    listAddNodeTail(pubsub_pending, item);
+}
+
+/* Incrementally resume chained-bucket defragmentation on deferred channel or
+ * pattern subscriber sets, looking up each entry by owned sds name so
+ * unsubscribes or disconnects between ticks never dangle pointers. */
+static doneStatus defragPubsubPendingStep(monotime endtime, kvstore *kvs) {
+    unsigned int iterations = 0;
+    long long prev_defragged = server.stat_active_defrag_hits;
+    unsigned long long prev_scanned = server.stat_active_defrag_scanned;
+
+    while (pubsub_pending && listLength(pubsub_pending) > 0) {
+        listNode *head = listFirst(pubsub_pending);
+        defragPubsubPendingItem *item = listNodeValue(head);
+
+        robj keyobj;
+        initStaticStringObject(keyobj, item->key);
+
+        hashtable *clients = NULL;
+        void **kv_ref = NULL;
+        dictEntry *pat_de = NULL;
+        if (kvs) {
+            kv_ref = kvstoreHashtableFindRef(kvs, item->slot, &keyobj);
+            if (kv_ref) clients = *kv_ref;
+        } else {
+            pat_de = dictFind(server.pubsub_patterns, &keyobj);
+            if (pat_de) clients = dictGetVal(pat_de);
+        }
+
+        if (!clients) {
+            listDelNode(pubsub_pending, head);
+            continue;
+        }
+
+        if (item->cursor == 0) {
+            hashtable *newclients = hashtableDefragTables(clients, activeDefragAlloc);
+            if (newclients) {
+                if (kvs)
+                    *kv_ref = newclients;
+                else
+                    pat_de->v.val = newclients;
+                clients = newclients;
+            }
+            if (!hashtableChainedBuckets(clients, 0) && !hashtableChainedBuckets(clients, 1)) {
+                listDelNode(pubsub_pending, head);
+                continue;
+            }
+        }
+
+        item->cursor = hashtableScanDefrag(clients,
+                                           item->cursor,
+                                           scanHashtableCallbackCountScanned,
+                                           NULL,
+                                           activeDefragAlloc,
+                                           HASHTABLE_SCAN_PREFETCH);
+        if (item->cursor == 0) {
+            listDelNode(pubsub_pending, head);
+        }
+
+        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+            server.stat_active_defrag_scanned - prev_scanned > 64) {
+            if (getMonotonicUs() >= endtime) break;
+            iterations = 0;
+            prev_defragged = server.stat_active_defrag_hits;
+            prev_scanned = server.stat_active_defrag_scanned;
+        }
+    }
+
+    return (!pubsub_pending || listLength(pubsub_pending) == 0) ? DEFRAG_DONE : DEFRAG_NOT_DONE;
+}
+
 /* Defragment a client-set hashtable's structure, main tables, and any
- * chained overflow buckets. Entries are borrowed client pointers and are not
- * relocated. */
-static void defragPubsubClientSet(hashtable **clients_ref) {
+ * chained overflow buckets. Sets larger than active_defrag_max_scan_fields or
+ * exceeding the cycle deadline are deferred for incremental resume. Entries are
+ * borrowed client pointers and are not relocated. */
+static void defragPubsubClientSet(hashtable **clients_ref, sds key_name, int slot, monotime endtime) {
     hashtable *clients = *clients_ref;
     hashtable *newclients = hashtableDefragTables(clients, activeDefragAlloc);
     if (newclients) {
         *clients_ref = newclients;
         clients = newclients;
     }
-    if (hashtableChainedBuckets(clients, 0) || hashtableChainedBuckets(clients, 1)) {
-        unsigned long cursor = 0;
-        do {
-            cursor = hashtableScanDefrag(clients,
-                                         cursor,
-                                         scanHashtableCallbackCountScanned,
-                                         NULL,
-                                         activeDefragAlloc,
-                                         HASHTABLE_SCAN_PREFETCH);
-        } while (cursor != 0);
+    if (!hashtableChainedBuckets(clients, 0) && !hashtableChainedBuckets(clients, 1))
+        return;
+
+    if (hashtableSize(clients) > server.active_defrag_max_scan_fields) {
+        defragPubsubEnqueuePending(key_name, slot, 0);
+        return;
     }
+
+    unsigned long cursor = 0;
+    unsigned int iterations = 0;
+    long long prev_defragged = server.stat_active_defrag_hits;
+    unsigned long long prev_scanned = server.stat_active_defrag_scanned;
+    do {
+        cursor = hashtableScanDefrag(clients,
+                                     cursor,
+                                     scanHashtableCallbackCountScanned,
+                                     NULL,
+                                     activeDefragAlloc,
+                                     HASHTABLE_SCAN_PREFETCH);
+        if (cursor == 0) break;
+
+        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+            server.stat_active_defrag_scanned - prev_scanned > 64) {
+            if (getMonotonicUs() >= endtime) {
+                defragPubsubEnqueuePending(key_name, slot, cursor);
+                break;
+            }
+            iterations = 0;
+            prev_defragged = server.stat_active_defrag_hits;
+            prev_scanned = server.stat_active_defrag_scanned;
+        }
+    } while (cursor != 0);
 }
 
 /* Defrag scan callback for a pubsub channels hashtable. */
@@ -789,17 +914,18 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
         hashtableCleanupIterator(&iter);
         /* The loop above looks clients up by the old pointer. */
         allocatorDefragFree(channel, allocation_size);
+        channel = newchannel;
     }
 
     /* Try to defrag the hashtable of subscribed clients and any child buckets. */
-    defragPubsubClientSet((hashtable **)clients_ref);
+    defragPubsubClientSet((hashtable **)clients_ref, objectGetVal(channel), ctx->kvstate.slot, ctx->endtime);
 
     server.stat_active_defrag_scanned++;
 }
 
 /* Defrag scan callback for server.pubsub_patterns (dictEntry of pattern robj -> clients hashtable). */
 static void defragPubsubPatternsCallback(void *privdata, void *elemref) {
-    UNUSED(privdata);
+    monotime endtime = *(monotime *)privdata;
     dictEntry **de_ref = (dictEntry **)elemref;
     dictEntry *de = *de_ref;
 
@@ -831,10 +957,11 @@ static void defragPubsubPatternsCallback(void *privdata, void *elemref) {
         }
         hashtableCleanupIterator(&iter);
         allocatorDefragFree(pattern, allocation_size);
+        pattern = newpattern;
     }
 
     hashtable *newclients = clients;
-    defragPubsubClientSet(&newclients);
+    defragPubsubClientSet(&newclients, objectGetVal(pattern), 0, endtime);
     if (newclients != clients) de->v.val = newclients;
 
     server.stat_active_defrag_scanned++;
@@ -1029,13 +1156,22 @@ static doneStatus defragStageKeysWithvolaItemsKvstore(monotime endtime, void *ta
 }
 
 
+static doneStatus defragPubsubPendingKvStep(monotime endtime, void *privdata) {
+    defragPubSubCtx *ctx = privdata;
+    return defragPubsubPendingStep(endtime, ctx->kvstate.kvs);
+}
+
 static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void *privdata) {
     // target is server.pubsub_channels or server.pubsubshard_channels
     getClientChannelsFnWrapper *fnWrapper = privdata;
-    defragPubSubCtx ctx;
+    static defragPubSubCtx ctx;
+    if (endtime == 0) {
+        defragPubsubPendingReset();
+    }
     ctx.getPubSubChannels = fnWrapper->fn;
+    ctx.endtime = endtime;
     return defragStageKvstoreHelper(endtime, (kvstore *)target,
-                                    defragPubsubScanCallback, NULL, &ctx);
+                                    defragPubsubScanCallback, defragPubsubPendingKvStep, &ctx);
 }
 
 static doneStatus defragStagePubsubPatterns(monotime endtime, void *target, void *privdata) {
@@ -1043,10 +1179,13 @@ static doneStatus defragStagePubsubPatterns(monotime endtime, void *target, void
     UNUSED(privdata);
     static unsigned long cursor = 0;
     static bool tables_defragged = false;
+    static bool scan_done = false;
 
     if (endtime == 0) {
+        defragPubsubPendingReset();
         cursor = 0;
         tables_defragged = false;
+        scan_done = false;
         return DEFRAG_NOT_DONE;
     }
 
@@ -1061,13 +1200,8 @@ static doneStatus defragStagePubsubPatterns(monotime endtime, void *target, void
     unsigned long long prev_scanned = server.stat_active_defrag_scanned;
 
     while (true) {
-        cursor = hashtableScanDefrag(server.pubsub_patterns,
-                                     cursor,
-                                     defragPubsubPatternsCallback,
-                                     NULL,
-                                     activeDefragAlloc,
-                                     HASHTABLE_SCAN_EMIT_REF | HASHTABLE_SCAN_PREFETCH);
-        if (cursor == 0) return DEFRAG_DONE;
+        if (defragPubsubPendingStep(endtime, NULL) == DEFRAG_NOT_DONE) return DEFRAG_NOT_DONE;
+        if (scan_done) return DEFRAG_DONE;
 
         if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
             server.stat_active_defrag_scanned - prev_scanned > 64) {
@@ -1076,6 +1210,14 @@ static doneStatus defragStagePubsubPatterns(monotime endtime, void *target, void
             prev_defragged = server.stat_active_defrag_hits;
             prev_scanned = server.stat_active_defrag_scanned;
         }
+
+        cursor = hashtableScanDefrag(server.pubsub_patterns,
+                                     cursor,
+                                     defragPubsubPatternsCallback,
+                                     &endtime,
+                                     activeDefragAlloc,
+                                     HASHTABLE_SCAN_EMIT_REF | HASHTABLE_SCAN_PREFETCH);
+        if (cursor == 0) scan_done = true;
     }
 }
 
@@ -1265,6 +1407,7 @@ static void endDefragCycle(bool normal_termination) {
         defrag_later = NULL;
     }
     defrag_later_cursor = 0;
+    defragPubsubPendingReset();
 
     size_t frag_bytes;
     float frag_pct = getAllocatorFragmentation(&frag_bytes);

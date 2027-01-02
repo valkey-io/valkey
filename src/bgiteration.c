@@ -508,6 +508,7 @@ struct fullScanIterator {
      * ordering, at the time of iterator creation.  Iteration proceeds from 0..N based on the
      * original ordering. */
     int iter_db;
+    int next_db_index; // position in the sorted created DB IDs
 
     // Iterator for the DB orig_to_cur_db[iter_db]
     kvstore *kvs;     // keep track of kvs associated with iter_dbi
@@ -537,18 +538,23 @@ static fifo *fullScanIteratorGetEntries(genericIterator *genIt, int *orig_dbid, 
     fifo *dbEntryFifo = fifoCreate();
     while (fifoLength(dbEntryFifo) == 0) {
         while (it->kvs == NULL) {
-            if (++it->iter_db >= server.dbnum) {
+            /* SWAPDB creates both endpoint DBs, so the set of created IDs is the
+             * same in original and current order. Walk the original IDs, then
+             * resolve each one to its current location. New IDs may have been
+             * inserted before our cursor since the last call. */
+            it->next_db_index = createdDbIndexAfter(it->next_db_index, it->iter_db);
+            if (it->next_db_index == server.created_db_count) {
+                it->iter_db = server.dbnum;
                 fifoRelease(dbEntryFifo);
                 return NULL; // Iteration complete
             }
+            it->iter_db = server.created_db_ids[it->next_db_index++];
             serverDb *db = server.db[it->orig_to_cur_db[it->iter_db]];
-            if (db != NULL) {
-                it->kvs = db->keys;
-                it->kvs_didx = kvstoreGetFirstNonEmptyHashtableIndex(it->kvs);
-                it->ht_cursor = 0;
-                if (it->kvs_didx == KVSTORE_INDEX_NOT_FOUND) it->kvs = NULL;
-                if (it->kvs != NULL) pauseRehashForKvsHashtable(it->kvs, it->kvs_didx);
-            }
+            it->kvs = db->keys;
+            it->kvs_didx = kvstoreGetFirstNonEmptyHashtableIndex(it->kvs);
+            it->ht_cursor = 0;
+            if (it->kvs_didx == KVSTORE_INDEX_NOT_FOUND) it->kvs = NULL;
+            if (it->kvs != NULL) pauseRehashForKvsHashtable(it->kvs, it->kvs_didx);
         }
 
         hashtable *ht = kvstoreGetHashtable(it->kvs, it->kvs_didx);
@@ -639,6 +645,7 @@ static genericIterator *fullScanIteratorCreate(void) {
         it->cur_to_orig_db[i] = i;
     }
     it->iter_db = -1;
+    it->next_db_index = 0;
     it->kvs = NULL;
 
     it->callbacks.release = fullScanIteratorRelease;
@@ -1841,11 +1848,19 @@ static void handleSwapdb(int db1, int db2) {
 
 
 static bool isDbSignificant(int dbid) {
-    unsigned long long totalKeys = 0;
-    for (int i = 0; i < server.dbnum; i++) {
-        totalKeys += (server.db[i]) ? dbSize(server.db[i]) : 0;
+    serverDb *target = server.db[dbid];
+    unsigned long long remaining = target ? dbSize(target) : 0;
+    if (remaining == 0) return false;
+
+    /* A strict majority must have more keys than all other DBs combined. */
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (db == target) continue;
+        unsigned long long keys = dbSize(db);
+        if (keys >= remaining) return false;
+        remaining -= keys;
     }
-    return (server.db[dbid]) ? (dbSize(server.db[dbid]) > totalKeys / 2) : false;
+    return true;
 }
 
 

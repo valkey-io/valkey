@@ -236,6 +236,7 @@ class BgIterationTest : public ::testing::Test {
     void initializeServerDb(int dbid, int slot_count_bits = 0) {
         server.db[dbid] = static_cast<serverDb *>(zcalloc(sizeof(serverDb)));
         server.db[dbid]->id = dbid;
+        trackCreatedDatabase(dbid);
         server.db[dbid]->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, 0);
         server.db[dbid]->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, 0);
         server.db[dbid]->watched_keys = dictCreate(&keylistDictType);
@@ -309,12 +310,17 @@ class BgIterationTest : public ::testing::Test {
         bgIteration_feedIterators(); // process returning stuff before deleting DB
         bgIteration_feedIterators(); // in case an iterator was closed there might be more
         for (int i = 0; i < server.dbnum; i++) {
+            if (server.db[i] == NULL) continue;
             if (server.db[i]->keys) kvstoreRelease(server.db[i]->keys);
             if (server.db[i]->expires) kvstoreRelease(server.db[i]->expires);
             dictRelease(server.db[i]->watched_keys);
             zfree(server.db[i]);
         }
         zfree(server.db);
+        zfree(server.created_db_ids);
+        server.created_db_ids = NULL;
+        server.created_db_count = 0;
+        server.created_db_capacity = 0;
 
         if (c != NULL) freeTestClient(c);
         EXPECT_EQ(server.in_call, 0); // make sure tests are handling this properly
@@ -2616,6 +2622,36 @@ TEST_F(BgIterationTest, terminateWithReplication) {
 }
 
 
+TEST_F(BgIterationTest, scanSparseDbsCreatedAndSwappedDuringIteration) {
+    server.dbnum = 65536;
+    server.db = (serverDb **)zrealloc(server.db, sizeof(*server.db) * server.dbnum);
+    memset(server.db + DB_COUNT, 0, (server.dbnum - DB_COUNT) * sizeof(*server.db));
+    initializeServerDb(4);
+    addKeyToDb(4, "Four", "four");
+    initializeServerDb(6);
+    addKeyToDb(6, "Six", "six");
+    initializeServerDb(8);
+    addKeyToDb(8, "Eight", "eight");
+
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, LAST_ITEM);
+    expectReadDbKeyValue(it, 4, "Four", "four");
+
+    // DB 6 is queued. Insert IDs on both sides of the cursor, then swap two future DBs.
+    initializeServerDb(2);
+    addKeyToDb(2, "Two", "two");
+    initializeServerDb(7);
+    addKeyToDb(7, "Seven", "seven");
+    simulateSwapDB(7, 8);
+    expectReadDbKeyValue(it, 6, "Six", "six");
+    expectReadSwapDB(it, 7, 8);
+    expectReadDbKeyValue(it, 8, "Seven", "seven");
+    expectReadDbKeyValue(it, 7, "Eight", "eight");
+    expectReadComplete(it);
+}
+
+
 // SWAPDB tests - Get ready for the mind-bend...
 
 /* In the non-consistent iterator (without replication), items are identified with the DBID at
@@ -2740,6 +2776,31 @@ TEST_F(BgIterationTest, swapDB_eventual) {
 
 
 // FLUSHDB & FLUSHALL Tests
+
+TEST_F(BgIterationTest, flushDB_majorityTerminatesIterator) {
+    simpleDelItem(ITEMS_PER_DB); // DB 0 now holds 8 of the 15 keys.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    simulateFlushDB(0);
+    expectAnythingCleanup(it);
+    EXPECT_TRUE(cleanupTerminated);
+}
+
+TEST_F(BgIterationTest, flushDB_matchAcrossTwoOtherDbsKeepsIterator) {
+    server.dbnum = 3;
+    server.db = (serverDb **)zrealloc(server.db, sizeof(*server.db) * server.dbnum);
+    initializeServerDb(2);
+    simpleDelItem(ITEMS_PER_DB);
+    addKeyToDb(2, "Third", "third"); // DB 0 has 8 keys, the other DBs have 7 and 1.
+
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    simulateFlushDB(0);
+    expectAnythingCleanup(it);
+    EXPECT_FALSE(cleanupTerminated);
+}
 
 TEST_F(BgIterationTest, flushDB_flushAll) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,

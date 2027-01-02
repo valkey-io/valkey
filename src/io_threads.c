@@ -473,8 +473,10 @@ static void createIOThread(int id) {
     spscInit(&io_private_inbox[id], IO_SPSC_QUEUE_SIZE);
 
     pthread_t tid;
-    pthread_mutex_init(&io_threads_mutex[id], NULL);
-    pthread_mutex_lock(&io_threads_mutex[id]); /* Thread will be stopped. */
+    int ret = pthread_mutex_init(&io_threads_mutex[id], NULL);
+    serverAssert(ret == 0);
+    ret = pthread_mutex_lock(&io_threads_mutex[id]); /* Thread will be stopped. */
+    serverAssert(ret == 0);
 
     pthread_attr_t attr;
     serverInitThreadAttribute(&attr);

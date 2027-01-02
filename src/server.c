@@ -185,9 +185,8 @@ void filterInvalidLogfmtChar(char *safemsg, size_t safemsglen, const char *msg) 
     safemsg[index] = '\0';
 }
 
-/* Low level logging. To use only for very big messages; otherwise,
- * serverLog() is to prefer. */
-void serverLogRaw(int level, const char *msg) {
+/* The caller has already checked the applicable log level. */
+static void writeLogMessage(int level, const char *msg) {
     const int syslogLevelMap[] = {LOG_DEBUG, LOG_INFO, LOG_NOTICE, LOG_WARNING};
     const char *c = ".-*#";
     const char *verbose_level[] = {"debug", "info", "notice", "warning"};
@@ -200,7 +199,6 @@ void serverLogRaw(int level, const char *msg) {
     int log_to_stdout = server.logfile[0] == '\0';
 
     level &= 0xff; /* clear flags */
-    if (level < server.verbosity) return;
 
     /* We open and close the log file in every call to support log rotation.
      * This allows external processes to move or truncate the log file without
@@ -274,9 +272,13 @@ void serverLogRaw(int level, const char *msg) {
     if (server.syslog_enabled) syslog(syslogLevelMap[level], "%s", msg);
 }
 
-/* Like serverLogRaw() but with printf-alike support. This is the function that
- * is used across the code. The raw version is only used in order to dump
- * the INFO output on crash. */
+/* Log preformatted messages using the global log level. */
+void serverLogRaw(int level, const char *msg) {
+    if ((level & 0xff) < server.verbosity) return;
+    writeLogMessage(level, msg);
+}
+
+/* The logging macros filter messages before evaluating format arguments. */
 void _serverLog(int level, const char *fmt, ...) {
     va_list ap;
     char msg[LOG_MAX_LEN];
@@ -285,7 +287,7 @@ void _serverLog(int level, const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
-    serverLogRaw(level, msg);
+    writeLogMessage(level, msg);
 }
 
 /* Low level logging from signal handler. Should be used with pre-formatted strings.

@@ -83,7 +83,9 @@ configEnum syslog_facility_enum[] = {
     {"local7", LOG_LOCAL7},
     {NULL, 0}};
 
-configEnum loglevel_enum[] = {
+/* The global loglevel skips the component-only inherit entry. */
+configEnum component_loglevel_enum[] = {
+    {"inherit", LL_INHERIT},
     {"debug", LL_DEBUG},
     {"verbose", LL_VERBOSE},
     {"notice", LL_NOTICE},
@@ -3626,7 +3628,8 @@ standardConfig static_configs[] = {
     createEnumConfig("supervised", NULL, IMMUTABLE_CONFIG, supervised_mode_enum, server.supervised_mode, SUPERVISED_NONE, NULL, NULL),
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
-    createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
+    createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, component_loglevel_enum + 1, server.verbosity, LL_NOTICE, NULL, NULL),
+    createEnumConfig("loglevel-dual-channel", NULL, MODIFIABLE_CONFIG, component_loglevel_enum, server.dual_channel_verbosity, LL_INHERIT, NULL, NULL),
     createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),

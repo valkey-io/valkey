@@ -512,6 +512,7 @@ typedef enum {
 #define SORT_OP_GET 0
 
 /* Log levels */
+#define LL_INHERIT -1
 #define LL_DEBUG 0
 #define LL_VERBOSE 1
 #define LL_NOTICE 2
@@ -2166,6 +2167,7 @@ struct valkeyServer {
 
     /* Configuration */
     int verbosity;               /* Loglevel verbosity */
+    int dual_channel_verbosity;  /* LL_INHERIT follows verbosity. */
     int hide_user_data_from_log; /* Hide or redact user data, or data that may contain user data, from the log. */
     int maxidletime;             /* Client timeout in seconds */
     int tcpkeepalive;            /* Set SO_KEEPALIVE if non-zero. */
@@ -4757,10 +4759,14 @@ void debugPauseProcess(void);
         _serverLog(level, __VA_ARGS__);                 \
     } while (0)
 
-/* dualChannelServerLog - Log messages related to dual-channel operations
- * This macro wraps the serverLog function, prepending "<Dual Channel>"
- * to the log message. */
-#define dualChannelServerLog(level, ...) serverLog(level, "Dual channel replication: " __VA_ARGS__)
+#define dualChannelServerLog(level, ...)                                 \
+    do {                                                                 \
+        int dc_level = (level);                                          \
+        int dc_verbosity = server.dual_channel_verbosity;                \
+        if (dc_verbosity == LL_INHERIT) dc_verbosity = server.verbosity; \
+        if ((dc_level & 0xff) < dc_verbosity) break;                     \
+        _serverLog(dc_level, "Dual channel replication: " __VA_ARGS__);  \
+    } while (0)
 
 #define replicaBioSaveServerLog(level, ...) serverLog(level, "Replica bio thread: " __VA_ARGS__)
 

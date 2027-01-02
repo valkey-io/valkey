@@ -233,6 +233,10 @@ replica. The primary must also have `repl-diskless-sync` enabled, since the
 snapshot is streamed over the connection. Changing the setting does not affect a
 synchronization that is already running; it applies to subsequent ones.
 
+To change the verbosity of messages prefixed with `Dual channel replication:`,
+use `CONFIG SET loglevel-dual-channel debug` or any other `loglevel` value.
+The default, `inherit`, follows changes to the global `loglevel`.
+
 When the primary uses `forkless-policy prefer-forkless` and a full sync can be
 forkless, a [forkless full sync](forkless.md) is used. It sends the writes made
 during the sync inline with the snapshot, rather than buffering the replication

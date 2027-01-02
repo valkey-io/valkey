@@ -525,6 +525,7 @@ ENGINE_SERVER_OBJ = \
     adlist.o \
     ae.o \
     allocator_defrag.o \
+    allocator_stats.o \
     anet.o \
     aof.o \
 	bgiteration.o \

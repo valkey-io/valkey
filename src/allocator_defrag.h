@@ -1,6 +1,8 @@
 #ifndef __ALLOCATOR_DEFRAG_H
 #define __ALLOCATOR_DEFRAG_H
 
+#include <stdint.h>
+
 #if defined(USE_JEMALLOC)
 #include <jemalloc/jemalloc.h>
 /* We can enable the server defrag capabilities only if we are using Jemalloc
@@ -14,10 +16,21 @@
 #endif
 #endif
 
+/* Represents detailed information about a jemalloc bin.
+ *
+ * This struct provides metadata about a jemalloc bin, including the size of
+ * its regions and the number of regions per slab.
+ */
+typedef struct jeBinInfo {
+    size_t reg_size; /* Size of each region in the bin. */
+    uint32_t nregs;  /* Number of regions per slab. */
+} jeBinInfo;
+
 int allocatorDefragInit(void);
 void allocatorDefragFree(void *ptr, size_t size);
 __attribute__((malloc)) void *allocatorDefragAlloc(size_t size);
-unsigned long allocatorDefragGetFragSmallbins(void);
+void allocatorDefragUpdateBinUsage(void);
+const jeBinInfo *allocatorDefragGetBinInfo(unsigned *nbins);
 int allocatorShouldDefrag(void *ptr);
 float getAllocatorFragmentation(size_t *out_frag_bytes);
 

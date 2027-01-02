@@ -1795,6 +1795,7 @@ struct malloc_stats {
     size_t allocator_resident;
     size_t allocator_muzzy;
     size_t allocator_frag_smallbins_bytes;
+    monotime collection_time; /* When the allocator stats sample was taken. */
 };
 
 /*-----------------------------------------------------------------------------

@@ -38,6 +38,25 @@ start_server {tags {"memefficiency external:skip"}} {
     }
 }
 
+start_server {tags {"memefficiency external:skip"}} {
+    if {[string match {*jemalloc*} [s mem_allocator]]} {
+        test "Allocator stats are refreshed every 100 ms, regardless of hz" {
+            # The defrag check runs on every tick, so enable it where the build supports it.
+            catch {r config set activedefrag yes}
+            foreach hz {1 100} {
+                r config set hz $hz
+                set start [clock milliseconds]
+                set before [r debug mallctl epoch]
+                after 1000
+                set refreshes [expr {[r debug mallctl epoch] - $before}]
+                set elapsed [expr {[clock milliseconds] - $start}]
+                # A slow runner can sleep for longer, so the upper bound follows the time that passed.
+                assert_range $refreshes 5 [expr {2 * $elapsed / 100}]
+            }
+        }
+    }
+}
+
 
 run_solo {defrag} {
     # make logging a bit more readable
@@ -75,7 +94,7 @@ run_solo {defrag} {
         # Note, this delay is outside of the "if" so that behavior is the same, with and
         #  without verbose logging.  Also, this allows for assertions to follow without
         #  adding additional delay statements
-        after 120  ;# serverCron only updates the info once in 100ms
+        after 250  ;# the allocator stats are sampled once in 100ms, and serverCron copies them once in 100ms
         if {$::verbose} {
             puts "Frag info: $title"
             puts "    used: [to_mb [s allocator_allocated]]"

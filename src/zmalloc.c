@@ -806,47 +806,6 @@ size_t zmalloc_get_rss(void) {
 
 #if defined(USE_JEMALLOC)
 
-#define STRINGIFY_(x) #x
-#define STRINGIFY(x) STRINGIFY_(x)
-
-int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
-    uint64_t epoch = 1;
-    size_t sz;
-    *allocated = *resident = *active = 0;
-    /* Update the statistics cached by mallctl. */
-    sz = sizeof(epoch);
-    je_mallctl("epoch", &epoch, &sz, &epoch, sz);
-    sz = sizeof(size_t);
-    /* Unlike RSS, this does not include RSS from shared libraries and other non
-     * heap mappings. */
-    je_mallctl("stats.resident", resident, &sz, NULL, 0);
-    /* Unlike resident, this doesn't not include the pages jemalloc reserves
-     * for re-use (purge will clean that). */
-    je_mallctl("stats.active", active, &sz, NULL, 0);
-    /* Unlike zmalloc_used_memory, this matches the stats.resident by taking
-     * into account all allocations done by this process (not only zmalloc). */
-    je_mallctl("stats.allocated", allocated, &sz, NULL, 0);
-
-    /* Retained memory is memory released by `madvised(..., MADV_DONTNEED)`, which is not part
-     * of RSS or mapped memory, and doesn't have a strong association with physical memory in the OS.
-     * It is still part of the VM-Size, and may be used again in later allocations. */
-    if (retained) {
-        *retained = 0;
-        je_mallctl("stats.retained", retained, &sz, NULL, 0);
-    }
-
-    /* Unlike retained, Muzzy represents memory released with `madvised(..., MADV_FREE)`.
-     * These pages will show as RSS for the process, until the OS decides to re-use them. */
-    if (muzzy) {
-        size_t pmuzzy, page;
-        assert(!je_mallctl("stats.arenas." STRINGIFY(MALLCTL_ARENAS_ALL) ".pmuzzy", &pmuzzy, &sz, NULL, 0));
-        assert(!je_mallctl("arenas.page", &page, &sz, NULL, 0));
-        *muzzy = pmuzzy * page;
-    }
-
-    return 1;
-}
-
 void set_jemalloc_bg_thread(int enable) {
     /* let jemalloc do purging asynchronously, required when there's no traffic
      * after flushdb */
@@ -855,13 +814,6 @@ void set_jemalloc_bg_thread(int enable) {
 }
 
 #else
-
-int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
-    *allocated = *resident = *active = 0;
-    if (retained) *retained = 0;
-    if (muzzy) *muzzy = 0;
-    return 1;
-}
 
 void set_jemalloc_bg_thread(int enable) {
     ((void)(enable));

@@ -971,6 +971,28 @@ start_server {tags {"cli external:skip logreqres:skip"} overrides {enable-script
 }
 
 start_server {tags {"cli external:skip tls:skip logreqres:skip"} overrides {enable-script-debug yes}} {
+    test "valkey-cli --ldb --eval restart does not double-free script" {
+        set scriptfile [tmpfile "cli_ldb_script"]
+        set sf [open $scriptfile "w"]
+        puts $sf "return 1"
+        close $sf
+        set infile [tmpfile "cli_ldb_input"]
+        set inf [open $infile "w"]
+        puts $inf "restart"
+        puts $inf "restart"
+        puts $inf "quit"
+        close $inf
+        test_defer [list file delete $scriptfile]
+        test_defer [list file delete $infile]
+
+        set cmd [valkeycli [srv host] [srv port] [list --ldb --eval $scriptfile]]
+        set fd [open "|$cmd < $infile" "r"]
+        fconfigure $fd -translation binary
+        set out [read $fd 1048576]
+        close $fd
+        assert_equal 3 [llength [regexp -all -inline {Lua debugging session started} $out]]
+    }
+
     test_interactive_cli "Failed SCRIPT DEBUG keeps the debug mode set before" {
         assert_equal "OK" [run_command $fd "script debug yes"]
         assert_match "*No scripting engine found*" [run_command $fd "script debug yes nosuchengine"]

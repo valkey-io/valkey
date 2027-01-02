@@ -3028,18 +3028,24 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         set sub [valkey_deferring_client]
         $sub subscribe __keyspace@9__:ab:k
         $sub read
+        # The script below runs until a client is named abortscript, which it
+        # learns from CLIENT LIST. It cannot be killed once it wrote, so end
+        # it also when the test fails.
+        r DEBUG set-disable-deny-scripts 1
+        test_defer_fail {catch {r client setname abortscript}}
         r DEBUG reply-blocking-pause aof
         set busy [valkey_deferring_client]
         set off0 [s master_repl_offset]
         $busy set ab:before x
         wait_for_condition 50 20 {[s master_repl_offset] > $off0} else {fail "write not applied"}
         set off_before [s master_repl_offset]
+        # A script yields to other clients once per 100000 Lua instructions:
+        # the empty loop makes that once per pass, however slow the server is.
         $busy eval {
             redis.call('set', KEYS[1], 'v')
-            local t = redis.call('time')
             while true do
-                local n = redis.call('time')
-                if (n[1] - t[1]) * 1000000 + (n[2] - t[2]) > 1000000 then break end
+                for i = 1, 100000 do end
+                if string.find(redis.call('client', 'list'), 'abortscript') then break end
             end
             return 1
         } 1 ab:k
@@ -3052,6 +3058,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         set other [valkey_deferring_client]
         $other client id
         $other read
+        # CLIENT SETNAME is allowed too, and lets the script finish.
+        $other client setname abortscript
+        assert_equal OK [$other read]
         wait_for_condition 100 50 {[catch {r ping} e] == 0} else {fail "script did not finish"}
         # Only the write before the script is durable: the script's event,
         # which belongs to a later offset, must stay held.
@@ -3068,6 +3077,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal 1 [$busy read]
         assert_equal {message __keyspace@9__:ab:k set} [$sub read]
         foreach c [list $sub $busy $other] { $c close }
+        r DEBUG set-disable-deny-scripts 0
     }
 }
 

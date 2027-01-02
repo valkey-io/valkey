@@ -749,15 +749,32 @@ void quicklistDelEntry(quicklistIter *iter, quicklistEntry *entry) {
             iter->current = prev;
             iter->offset = -1;
         }
+        return;
     }
-    /* else if (!deleted_node), no changes needed.
-     * we already reset iter->zi above, and the existing iter->offset
-     * doesn't move again because:
-     *   - [1, 2, 3] => delete offset 1 => [1, 3]: next element still offset 1
-     *   - [1, 2, 3] => delete offset 0 => [2, 3]: next element still offset 0
-     *  if we deleted the last element at offset N and now
-     *  length of this listpack is N-1, the next call into
-     *  quicklistNext() will jump to the next node. */
+
+    /* else if (!deleted_node), entry->zi is now the element after the deleted
+     * one, or NULL if we deleted the last element. Move the iterator to the
+     * element next to the deleted one, so that quicklistNext() doesn't need to
+     * seek:
+     *   - [1, 2, 3] => delete 2 => [1, 3]: move to 1 if the direction is forward
+     *   - [1, 2, 3] => delete 2 => [1, 3]: move to 3 if the direction is backward
+     *  if there is no such element, we deleted the first one in the iteration
+     *  direction. Leave zi NULL and let quicklistNext() seek to that end of the
+     *  listpack (offset 0 or -1), which is cheap. */
+    unsigned char *lp = entry->node->entry;
+    if (iter->direction == AL_START_HEAD) {
+        iter->zi = entry->zi ? lpPrev(lp, entry->zi) : lpLast(lp);
+        if (!iter->zi)
+            iter->offset = 0;
+        else if (iter->offset >= 0)
+            iter->offset--;
+    } else if (iter->direction == AL_START_TAIL) {
+        iter->zi = entry->zi;
+        if (!iter->zi)
+            iter->offset = -1;
+        else if (iter->offset < 0)
+            iter->offset++;
+    }
 }
 
 /* Replace quicklist entry by 'data' with length 'sz'. */

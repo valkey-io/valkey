@@ -3086,7 +3086,7 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save {} forkles
             # HDEL commands (and nothing for refreshed keys/fields) to repl_backlog.
             set histlen [status $replica repl_backlog_histlen]
             assert {$histlen > 0}
-            set psync_sock [expr {$::tls ? [::tls::socket [srv 0 host] [srv 0 port]] : [socket [srv 0 host] [srv 0 port]]}]
+            set psync_sock [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
             fconfigure $psync_sock -translation binary
             puts -nonewline $psync_sock "PSYNC [status $replica master_replid2] [status $replica second_repl_offset]\r\n"
             flush $psync_sock

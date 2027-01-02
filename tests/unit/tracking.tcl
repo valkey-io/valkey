@@ -139,6 +139,66 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {$keys eq {otherkey1{t} otherkey2{t}}}
     }
 
+    test {Tracking NOLOOP client stays tracked after writing its own key} {
+        r CLIENT TRACKING off
+        r CLIENT TRACKING on REDIRECT $redir_id NOLOOP
+        r GET loopkey2{t}
+        r SET loopkey2{t} 1 ; # Own write: no invalidation, but the registration must survive
+        $rd_sg SET loopkey2{t} 2; # Another client's write: we should get this
+        set keys [lsort [lindex [$rd_redirection read] 2]]
+        assert {$keys eq {loopkey2{t}}}
+    }
+
+    test {Tracking NOLOOP write drops other trackers but keeps the writer} {
+        r CLIENT TRACKING off
+        r FLUSHALL
+        set rd_other [valkey_deferring_client]
+        test_defer [list $rd_other close]
+        $rd_other CLIENT TRACKING on REDIRECT $redir_id
+        $rd_other read
+        r CLIENT TRACKING on REDIRECT $redir_id NOLOOP
+        r GET sharedkey{t}
+        $rd_other GET sharedkey{t}
+        $rd_other read
+        # Both clients now track the key, so the key's client set has 2 items.
+        set items_before [s 0 tracking_total_items]
+        r SET sharedkey{t} 1 ; # Own write: the other tracker is invalidated and drops out, the writer stays registered
+        set keys [lindex [$rd_redirection read] 2]
+        assert {$keys eq {sharedkey{t}}}
+        assert_equal [expr {$items_before - 1}] [s 0 tracking_total_items]
+        $rd_sg SET sharedkey{t} 2; # The writer is still tracked, so we should get this one
+        set keys [lindex [$rd_redirection read] 2]
+        assert {$keys eq {sharedkey{t}}}
+        $rd_other CLIENT TRACKING off
+        $rd_other read
+    }
+
+    test {Tracking table eviction still applies to keys tracked by a NOLOOP client} {
+        r CLIENT TRACKING off
+        r FLUSHALL
+        r CLIENT TRACKING on REDIRECT $redir_id NOLOOP
+        r DEBUG PAUSE-CRON 1
+        test_defer [list r DEBUG PAUSE-CRON 0]
+        r MSET evictkey1{t} 1 evictkey2{t} 2 evictkey3{t} 3
+        r MGET evictkey1{t} evictkey2{t} evictkey3{t}
+        test_config_set r tracking-table-max-keys 1
+        # A command from the tracking client itself runs the eviction check
+        # on the command path. Eviction is not a write by the client, so the
+        # NOLOOP skip must not keep its keys in the table: the limit has to
+        # be enforced and the evicted keys invalidated.
+        r PING
+        r DEBUG PAUSE-CRON 0
+        assert {[s 0 tracking_total_keys] <= 1}
+        set keys {}
+        for {set i 0} {$i < 2} {incr i} {
+            lappend keys {*}[lindex [$rd_redirection read] 2]
+        }
+        assert {[llength $keys] == 2}
+        foreach k $keys {
+            assert {[lsearch {evictkey1{t} evictkey2{t} evictkey3{t}} $k] >= 0}
+        }
+    } {} {needs:debug}
+
     test {Tracking NOLOOP mode in BCAST mode works} {
         r CLIENT TRACKING off
         r CLIENT TRACKING on BCAST REDIRECT $redir_id NOLOOP

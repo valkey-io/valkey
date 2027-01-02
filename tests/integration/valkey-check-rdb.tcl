@@ -110,26 +110,51 @@ tags {"check-rdb external:skip logreqres:skip"} {
         assert_match {*Invalid DB ID 4294967295*} $result
     }
 
-    test {Check RDB with a DB ID at the stats limit, with and without --stats} {
-        # SELECTDB 268435455 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
-        # EOF, zero checksum. Without --stats the DB ID is valid.
-        set rdb [tmpfile stats-limit-selectdb.rdb]
-        write_binary_file $rdb [binary format a9H* REDIS0009 fe800fffffff00016b0176ff0000000000000000]
-        set status [catch {
-            exec $::VALKEY_CHECK_RDB_BIN $rdb
-        } result]
-        assert_equal 0 $status
-        assert_match {*RDB looks OK!*} $result
-
-        # With --stats it would overflow the stats array size.
-        set status [catch {
+    test {Check RDB stats cost does not grow with the highest selected DB ID} {
+        # One string key k=v in DB 100000: SELECTDB 100000, key, EOF, zero
+        # checksum. The DB ID is valid (databases accepts up to INT_MAX).
+        set rdb [tmpfile high-db-id.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe80000186a000016b0176ff0000000000000000]
+        set failed [catch {
             exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
-        } result options]
-        assert_equal 1 $status
-        set errorcode [dict get $options -errorcode]
-        assert_equal CHILDSTATUS [lindex $errorcode 0]
-        assert_equal 1 [lindex $errorcode 2]
-        assert_match {*DB ID 268435455 is too large for --stats (max 268435454)*} $result
+        } result]
+        assert_equal 0 $failed
+        assert_match {*RDB looks OK!*} $result
+        assert_match {*db.0.type.string.keys.total:0*} $result
+        assert_match {*db.100000.type.string.keys.total:1*} $result
+        # DB 99999 was never selected and holds nothing.
+        assert_no_match {*db.99999.*} $result
+    }
+
+    test {Check RDB stats prints selected DBs in ascending order and skips unselected ones} {
+        # SELECTDB 5 with key k=v, SELECTDB 2 with key m=v, EOF, zero checksum.
+        set rdb [tmpfile unordered-dbs.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe0500016b0176fe0200016d0176ff0000000000000000]
+        set failed [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
+        } result]
+        assert_equal 0 $failed
+        assert_match {*db.2.type.string.keys.total:1*} $result
+        assert_match {*db.5.type.string.keys.total:1*} $result
+        assert_no_match {*db.1.*} $result
+        assert_no_match {*db.3.*} $result
+        assert_no_match {*db.4.*} $result
+        set pos0 [string first "db.0.type.string" $result]
+        set pos2 [string first "db.2.type.string" $result]
+        set pos5 [string first "db.5.type.string" $result]
+        assert_equal 1 [expr {$pos0 >= 0 && $pos0 < $pos2 && $pos2 < $pos5}]
+    }
+
+    test {Check RDB stats reports DB 0 once when the file selects it} {
+        # SELECTDB 0 with key k=v, SELECTDB 2 with key m=v, EOF, zero checksum.
+        set rdb [tmpfile explicit-db0.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe0000016b0176fe0200016d0176ff0000000000000000]
+        set failed [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
+        } result]
+        assert_equal 0 $failed
+        assert_match {*db.0.type.string.keys.total:1*} $result
+        assert_equal 1 [llength [regexp -all -inline {db\.0\.type\.string\.keys\.total:} $result]]
     }
 
     test {Check RDB with an inline replication command} {

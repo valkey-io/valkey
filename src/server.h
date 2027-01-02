@@ -2221,7 +2221,8 @@ struct valkeyServer {
     off_t aof_rewrite_base_size;        /* AOF size on latest startup or rewrite. */
     off_t aof_current_size;             /* AOF current size (Including BASE + INCRs). */
     off_t aof_last_incr_size;           /* The size of the latest incr AOF. */
-    off_t aof_last_incr_fsync_offset;   /* AOF offset which is already requested to be synced to disk.
+    off_t aof_last_incr_fsync_offset;   /* AOF offset which is already requested to be synced to disk,
+                                         * or -1 when a failed repair left nothing of the file synced.
                                          * Compare with the aof_last_incr_size. */
     int aof_flush_sleep;                /* Micros to sleep before flush. (used by tests) */
     int aof_rewrite_scheduled;          /* Rewrite once BGSAVE terminates. */

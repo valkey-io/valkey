@@ -1197,6 +1197,41 @@ tags {"aof-integrity external:skip"} {
         }
     }
 
+    test "AOF integrity: a failed DEBUG LOADAOF keeps the chain" {
+        set sp [tmpdir server.aof-integrity-failed-debug-loadaof]
+        set overrides [list dir $sp appendonly yes appendfsync always aof-integrity-check yes aof-use-rdb-preamble no]
+        start_server [list overrides $overrides keep_persistence true] {
+            r set k1 v1
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r set k2 v2
+            set dir [lindex [r config get dir] 1]
+            set manifest [file join $dir appendonlydir appendonly.aof.manifest]
+            set base [get_base_aof_path r]
+            # An unknown command in place of the base's only write fails the load before it
+            # replays anything or reaches the INCR file the writer keeps appending to.
+            set base_content [read_binary_file $base]
+            set idx [string first "SET\r\n" $base_content]
+            assert {$idx >= 0}
+            write_binary_file $base [string replace $base_content $idx $idx+2 "XYZ"]
+            assert_error {*Error trying to load the AOF files*} {r debug loadaof}
+            assert_equal 1 [s aof_enabled]
+            # The block of this write has to chain from the checksum the writer had before
+            # the failed load, not from the one the load left half rebuilt.
+            r set k3 v3
+            write_binary_file $base $base_content
+        }
+        # Catch it: the checker exits non-zero on a broken chain, and an uncaught exec would
+        # abort the rest of this file instead of failing this test.
+        catch {exec $::VALKEY_CHECK_AOF_BIN $manifest} output
+        assert_match {*All AOF files and manifest are valid*} $output
+        start_server [list overrides [concat $overrides aof-load-truncated no] keep_persistence true] {
+            assert_equal v1 [r get k1]
+            assert_equal v2 [r get k2]
+            assert_equal v3 [r get k3]
+        }
+    }
+
     test "AOF integrity: DEBUG LOADAOF before a runtime disable is applied keeps the chain" {
         set sp [tmpdir server.aof-integrity-debug-loadaof-disable]
         start_server [list overrides [list dir $sp appendonly yes appendfsync always aof-integrity-check yes] keep_persistence true] {

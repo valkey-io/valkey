@@ -51,6 +51,10 @@ uint64_t TrackingTableTotalItems = 0; /* Total number of IDs stored across
                                          are using server side for CSC. */
 robj *TrackingChannelName;
 
+/* Number of keys added to the tracking table since trackingLimitUsedSlots()
+ * last ran, which invalidates at least as many while over the limit. */
+static uint64_t TrackingTableNewKeys = 0;
+
 /* This is the structure that we have as value of the PrefixTable, and
  * represents the list of keys modified, and the list of clients that need
  * to be notified, for a given prefix. */
@@ -254,6 +258,7 @@ void trackingRememberKeys(client *tracking, client *executing) {
             ids = raxNew();
             int inserted = raxTryInsert(TrackingTable, (unsigned char *)sdskey, sdslen(sdskey), ids, NULL);
             serverAssert(inserted == 1);
+            TrackingTableNewKeys++;
         } else {
             ids = result;
         }
@@ -542,7 +547,8 @@ void trackingInvalidateKeysOnFlushHeld(int async) {
 }
 
 /* Maximum time in microseconds a single call to trackingLimitUsedSlots()
- * spends invalidating keys. */
+ * spends invalidating keys, once it has invalidated as many as were added
+ * since the last call. */
 #define TRACKING_EVICTION_TIME_LIMIT_US 500
 
 /* Tracking forces the server to remember information about which client may have
@@ -558,6 +564,8 @@ void trackingInvalidateKeysOnFlushHeld(int async) {
 void trackingLimitUsedSlots(void) {
     static unsigned int timeout_counter = 0;
     if (TrackingTable == NULL) return;
+    uint64_t new_keys = TrackingTableNewKeys;
+    TrackingTableNewKeys = 0;
     if (server.tracking_table_max_keys == 0) return; /* No limits set. */
     size_t max_keys = server.tracking_table_max_keys;
     if (raxSize(TrackingTable) <= max_keys) {
@@ -567,8 +575,9 @@ void trackingLimitUsedSlots(void) {
 
     /* We have to invalidate a few keys to reach the limit again. The effort
      * we do here is proportional to the number of times we entered this
-     * function and found that we are still over the limit. */
-    int effort = 100 * (timeout_counter + 1);
+     * function and found that we are still over the limit, on top of the
+     * keys added since the last call. */
+    uint64_t effort = new_keys + 100 * ((uint64_t)timeout_counter + 1);
     monotime timer;
     elapsedStart(&timer);
 
@@ -590,8 +599,14 @@ void trackingLimitUsedSlots(void) {
         }
         /* A key can be tracked by any number of clients, so the number of
          * keys does not bound the work. Stop on time as well, the next calls
-         * continue the eviction. */
-        if (elapsedUs(timer) > TRACKING_EVICTION_TIME_LIMIT_US) break;
+         * continue the eviction. The time starts after as many keys are
+         * evicted as were added since the last call, so that reads of new
+         * keys cannot outpace the eviction. */
+        if (new_keys > 0) {
+            if (--new_keys == 0) elapsedStart(&timer);
+        } else if (elapsedUs(timer) > TRACKING_EVICTION_TIME_LIMIT_US) {
+            break;
+        }
     }
 
     /* If we reach this point, we were not able to go under the configured

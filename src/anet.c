@@ -504,6 +504,10 @@ static int anetTcpGenericConnect(char *err, const char *addr, int port, const ch
                 goto error;
             }
         }
+        /* Enable TCP_NODELAY by default. Set it before connect() because a
+         * non-blocking connect returns EINPROGRESS and jumps to end. */
+        anetEnableTcpNoDelay(NULL, s);
+
         if (connect(s, p->ai_addr, p->ai_addrlen) == -1) {
             /* If the socket is non-blocking, it is ok for connect() to
              * return an EINPROGRESS error here. */
@@ -512,9 +516,6 @@ static int anetTcpGenericConnect(char *err, const char *addr, int port, const ch
             s = ANET_ERR;
             continue;
         }
-
-        /* Enable TCP_NODELAY by default */
-        anetEnableTcpNoDelay(NULL, s);
 
         /* If we ended an iteration of the for loop without errors, we
          * have a connected socket. Let's return to the caller. */

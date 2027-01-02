@@ -1048,23 +1048,36 @@ static void timer_callback(ValkeyModuleCtx *ctx, void *data)
     ValkeyModule_FreeThreadSafeContext(reply_ctx);
 }
 
-/* unblock_by_timer <period_ms> <timeout_ms>
- * period_ms is the period of the timer.
- * timeout_ms is the blocking timeout. */
+static int timeout_callback(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc)
+{
+    UNUSED(argv);
+    UNUSED(argc);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "TIMEOUT");
+}
+
+/* unblock_by_timer <period_ms> <timeout_ms> [with_timeout_callback]
+ * with_timeout_callback defaults to 0 to preserve NULL-callback coverage. */
 int unblock_by_timer(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc)
 {
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return ValkeyModule_WrongArity(ctx);
 
     long long period;
     long long timeout;
+    long long with_timeout_callback = 0;
     if (ValkeyModule_StringToLongLong(argv[1],&period) != VALKEYMODULE_OK)
         return ValkeyModule_ReplyWithError(ctx,"ERR invalid period");
     if (ValkeyModule_StringToLongLong(argv[2],&timeout) != VALKEYMODULE_OK) {
         return ValkeyModule_ReplyWithError(ctx,"ERR invalid timeout");
     }
+    if (argc == 4 && (ValkeyModule_StringToLongLong(argv[3], &with_timeout_callback) != VALKEYMODULE_OK ||
+                      (with_timeout_callback != 0 && with_timeout_callback != 1))) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid timeout callback flag");
+    }
 
-    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(ctx, NULL, NULL, NULL, timeout);
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(
+        ctx, NULL, with_timeout_callback ? timeout_callback : NULL, NULL, timeout);
+    if (bc == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR block failed");
     ValkeyModule_CreateTimer(ctx, period, timer_callback, bc);
     return VALKEYMODULE_OK;
 }

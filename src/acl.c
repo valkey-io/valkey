@@ -707,6 +707,54 @@ static int ACLSetUserRoles(user *u, const char *spec, size_t speclen) {
     return C_OK;
 }
 
+/* Return 1 if the channel permissions granted by new_selectors are a superset
+ * of those granted by old_selectors across all selectors, or 0 otherwise.
+ * Matches patterns explicitly with sdscmp() (selector->channels lists have no
+ * custom match callback). */
+static int ACLSelectorsChannelsAreSuperset(list *new_selectors, list *old_selectors) {
+    listIter li;
+    listNode *ln;
+
+    /* If any selector in new_selectors grants all channels, it is a superset. */
+    listRewind(new_selectors, &li);
+    while ((ln = listNext(&li))) {
+        aclSelector *s = listNodeValue(ln);
+        if (s->flags & SELECTOR_FLAG_ALLCHANNELS) return 1;
+    }
+
+    /* Otherwise no new selector grants all channels: check every old selector. */
+    listRewind(old_selectors, &li);
+    while ((ln = listNext(&li))) {
+        aclSelector *old_s = listNodeValue(ln);
+        if (old_s->flags & SELECTOR_FLAG_ALLCHANNELS) return 0;
+
+        listIter cli;
+        listNode *cln;
+        listRewind(old_s->channels, &cli);
+        while ((cln = listNext(&cli))) {
+            sds old_pat = listNodeValue(cln);
+            int found = 0;
+            listIter nli;
+            listNode *nln;
+            listRewind(new_selectors, &nli);
+            while (!found && (nln = listNext(&nli))) {
+                aclSelector *new_s = listNodeValue(nln);
+                listIter ncli;
+                listNode *ncln;
+                listRewind(new_s->channels, &ncli);
+                while ((ncln = listNext(&ncli))) {
+                    if (sdscmp(old_pat, listNodeValue(ncln)) == 0) {
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+            if (!found) return 0;
+        }
+    }
+    return 1;
+}
+
 /* High-level function to set multiple ACL rules on a role atomically.
  * Uses a temporary role-flagged user + ACLSetUser() for validation.
  * Returns NULL on success, or an SDS error string on failure. */
@@ -763,29 +811,33 @@ static sds ACLStringSetRole(user *r, sds rolename, sds *argv, int argc) {
 
     /* Kill pubsub clients of member users whose channel access was revoked.
      * Since the role's selectors are already updated, the member's effective
-     * permissions reflect the new state. We build the new channel list from
-     * the member's effective permissions and check each client against it. */
-    if (pubsubTotalSubscriptions() > 0 && dictSize(r->members) > 0) {
-        dictIterator *mdi = dictGetIterator(r->members);
-        dictEntry *mde;
-        while ((mde = dictNext(mdi))) {
-            user *member = dictGetVal(mde);
-            if (ACLUserHasAllChannels(member)) continue;
+     * permissions reflect the new state. If the role's new selectors are a
+     * superset of its old channel permissions, no member lost access; otherwise
+     * perform a single O(C) pass over server.clients and lazily cache each
+     * affected member's effective channel list. */
+    if (pubsubTotalSubscriptions() > 0 && dictSize(r->members) > 0 &&
+        !ACLSelectorsChannelsAreSuperset(r->selectors, old_selectors)) {
+        rax *member_channels = raxNew();
+        listIter cli;
+        listNode *cln;
+        listRewind(server.clients, &cli);
+        while ((cln = listNext(&cli))) {
+            client *c = listNodeValue(cln);
+            if (getClientType(c) != CLIENT_TYPE_PUBSUB) continue;
+            if (!c->user || !dictFind(r->members, c->user)) continue;
 
-            list *upcoming = ACLUserGetChannels(member);
-            listIter cli;
-            listNode *cln;
-            listRewind(server.clients, &cli);
-            while ((cln = listNext(&cli))) {
-                client *c = listNodeValue(cln);
-                if (c->user != member) continue;
-                if (ACLShouldKillPubsubClient(c, upcoming)) {
-                    freeClientOrCloseLater(c, 0);
-                }
+            list *upcoming = NULL;
+            if (!raxFind(member_channels, (unsigned char *)&c->user, sizeof(c->user),
+                         (void **)&upcoming)) {
+                upcoming = ACLUserHasAllChannels(c->user) ? NULL : ACLUserGetChannels(c->user);
+                raxInsert(member_channels, (unsigned char *)&c->user, sizeof(c->user),
+                          upcoming, NULL);
             }
-            listRelease(upcoming);
+            if (upcoming && ACLShouldKillPubsubClient(c, upcoming)) {
+                freeClientOrCloseLater(c, 0);
+            }
         }
-        dictReleaseIterator(mdi);
+        raxFreeWithCallback(member_channels, listReleaseVoid);
     }
 
     listRelease(old_selectors);

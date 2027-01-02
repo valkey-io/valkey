@@ -32,6 +32,7 @@
 #include "rio.h"
 #include "functions.h"
 #include "module.h"
+#include "cluster_migrateslots.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -45,7 +46,6 @@
 off_t getAppendOnlyFileSize(sds filename, int *status);
 off_t getBaseAndIncrAppendOnlyFilesSize(aofManifest *am, int *status);
 int getBaseAndIncrAppendOnlyFilesNum(aofManifest *am);
-int aofFileExist(char *filename);
 int rewriteAppendOnlyFile(char *filename);
 aofManifest *aofLoadManifestFromFile(sds am_filepath);
 void aofManifestFreeAndUpdate(aofManifest *am);
@@ -217,6 +217,25 @@ sds getAofManifestAsString(aofManifest *am) {
     return buf;
 }
 
+/* Check whether `path` exists as a directory (`expect_dir != 0`) or regular
+ * file (`expect_dir == 0`).
+ * Returns:
+ *   1 if `path` exists and matches the expected type,
+ *   0 if `path` does not exist (ENOENT) or has a different type (setting
+ *     `*is_wrong_type = 1` when non-NULL),
+ *  -1 on any stat() error other than ENOENT (errno is preserved). */
+static int aofCheckPathExists(const char *path, int expect_dir, int *is_wrong_type) {
+    struct valkey_stat sb;
+    if (is_wrong_type) *is_wrong_type = 0;
+    if (valkey_stat(path, &sb) == -1) {
+        if (errno == ENOENT) return 0;
+        return -1;
+    }
+    int match = expect_dir ? S_ISDIR(sb.st_mode) : S_ISREG(sb.st_mode);
+    if (!match && is_wrong_type) *is_wrong_type = 1;
+    return match ? 1 : 0;
+}
+
 /* Load the manifest information from the disk to `server.aof_manifest`
  * when the server starts.
  *
@@ -229,14 +248,50 @@ sds getAofManifestAsString(aofManifest *am) {
  */
 void aofLoadManifestFromDisk(void) {
     server.aof_manifest = aofManifestCreate();
-    if (!dirExists(server.aof_dirname)) {
+    int dir_res = aofCheckPathExists(server.aof_dirname, 1, NULL);
+    if (dir_res == -1) {
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname,
+                      strerror(errno));
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Can't stat the AOF directory %s: %s", server.aof_dirname, strerror(errno));
+        return;
+    }
+    if (dir_res == 0) {
         serverLog(LL_DEBUG, "The AOF directory %s doesn't exist", server.aof_dirname);
         return;
     }
 
     sds am_name = getAofManifestFileName();
     sds am_filepath = makePath(server.aof_dirname, am_name);
-    if (!fileExist(am_filepath)) {
+    int wrong_type = 0;
+    int file_res = aofCheckPathExists(am_filepath, 0, &wrong_type);
+    if (file_res == -1) {
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
+            sdsfree(am_name);
+            sdsfree(am_filepath);
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
+        sdsfree(am_name);
+        sdsfree(am_filepath);
+        return;
+    }
+    if (wrong_type) {
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: the AOF manifest file %s is not a regular file", am_filepath);
+            sdsfree(am_name);
+            sdsfree(am_filepath);
+            exit(1);
+        }
+        serverLog(LL_WARNING, "The AOF manifest file %s is not a regular file", am_filepath);
+        sdsfree(am_name);
+        sdsfree(am_filepath);
+        return;
+    }
+    if (file_res == 0) {
         serverLog(LL_DEBUG, "The AOF manifest file %s doesn't exist", am_name);
         sdsfree(am_name);
         sdsfree(am_filepath);
@@ -247,6 +302,12 @@ void aofLoadManifestFromDisk(void) {
     if (am) aofManifestFreeAndUpdate(am);
     sdsfree(am_name);
     sdsfree(am_filepath);
+}
+
+static int aofNameHasSuffix(sds name, const char *suffix) {
+    size_t name_len = sdslen(name);
+    size_t suffix_len = strlen(suffix);
+    return name_len >= suffix_len && memcmp(name + name_len - suffix_len, suffix, suffix_len) == 0;
 }
 
 /* Generic manifest loading function, used in `aofLoadManifestFromDisk` and valkey-check-aof tool. */
@@ -342,16 +403,25 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath) {
                 goto loaderr;
             }
             am->base_aof_info = ai;
-            am->curr_base_file_seq = ai->file_seq;
+            if (ai->file_seq > am->curr_base_file_seq) am->curr_base_file_seq = ai->file_seq;
         } else if (ai->file_type == AOF_FILE_TYPE_HIST) {
             listAddNodeTail(am->history_aof_list, ai);
+            /* Advance sequence counters past history entries so newly allocated
+             * files on startup cannot collide with history files that
+             * aofDelHistoryFiles() is about to unlink. */
+            if (aofNameHasSuffix(ai->file_name, INCR_FILE_SUFFIX AOF_FORMAT_SUFFIX)) {
+                if (ai->file_seq > am->curr_incr_file_seq) am->curr_incr_file_seq = ai->file_seq;
+            } else if (aofNameHasSuffix(ai->file_name, BASE_FILE_SUFFIX AOF_FORMAT_SUFFIX) ||
+                       aofNameHasSuffix(ai->file_name, BASE_FILE_SUFFIX RDB_FORMAT_SUFFIX)) {
+                if (ai->file_seq > am->curr_base_file_seq) am->curr_base_file_seq = ai->file_seq;
+            }
         } else if (ai->file_type == AOF_FILE_TYPE_INCR) {
             if (ai->file_seq <= maxseq) {
                 err = "Found a non-monotonic sequence number";
                 goto loaderr;
             }
             listAddNodeTail(am->incr_aof_list, ai);
-            am->curr_incr_file_seq = ai->file_seq;
+            if (ai->file_seq > am->curr_incr_file_seq) am->curr_incr_file_seq = ai->file_seq;
             maxseq = ai->file_seq;
         } else {
             err = "Unknown AOF file type";
@@ -563,6 +633,16 @@ int writeAofManifestFile(sds buf) {
         goto cleanup;
     }
 
+    /* Sync the AOF directory before publishing the new manifest so any newly
+     * created or renamed AOF files it references are durable before rename(). */
+    if (fsyncFileDir(am_filepath) == -1) {
+        serverLog(LL_WARNING, "Fail to fsync AOF directory %s before manifest rename: %s.", am_filepath,
+                  strerror(errno));
+
+        ret = C_ERR;
+        goto cleanup;
+    }
+
     if (rename(tmp_am_filepath, am_filepath) != 0) {
         serverLog(LL_WARNING, "Error trying to rename the temporary AOF manifest file %s into %s: %s", tmp_am_name,
                   am_name, strerror(errno));
@@ -571,7 +651,7 @@ int writeAofManifestFile(sds buf) {
         goto cleanup;
     }
 
-    /* Also sync the AOF directory as new AOF files may be added in the directory */
+    /* Sync the AOF directory so the renamed manifest entry is durable. */
     if (fsyncFileDir(am_filepath) == -1) {
         serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
 
@@ -612,7 +692,15 @@ int persistAofManifest(aofManifest *am) {
  * problems, and the server will retry the upgrade process when it restarts.
  */
 void aofUpgradePrepare(aofManifest *am) {
-    serverAssert(!aofFileExist(server.aof_filename));
+    sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
+    int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
+    if (migrated_res == -1) {
+        serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
+        sdsfree(migrated_path);
+        exit(1);
+    }
+    sdsfree(migrated_path);
+    serverAssert(migrated_res == 0);
 
     /* Create AOF directory use 'server.aof_dirname' as the name. */
     if (dirCreateIfMissing(server.aof_dirname) == -1) {
@@ -726,9 +814,12 @@ void aofOpenIfNeededOnServerStart(void) {
      * we don't need atomic modification here. */
     sds aof_name = getLastIncrAofName(server.aof_manifest);
 
-    /* Here we should use 'O_APPEND' flag. */
+    /* Use O_TRUNC when creating a new INCR file (incr_aof_len == 0) so we never
+     * append to a stale unreferenced file left on disk; keep O_APPEND when
+     * reopening an existing INCR file from the manifest. */
     sds aof_filepath = makePath(server.aof_dirname, aof_name);
-    server.aof_fd = open(aof_filepath, O_WRONLY | O_APPEND | O_CREAT, 0666);
+    int open_flags = O_WRONLY | O_APPEND | O_CREAT | (incr_aof_len ? 0 : O_TRUNC);
+    server.aof_fd = open(aof_filepath, open_flags, 0666);
     sdsfree(aof_filepath);
     if (server.aof_fd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", aof_name, strerror(errno));
@@ -741,7 +832,11 @@ void aofOpenIfNeededOnServerStart(void) {
         exit(1);
     }
 
-    server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, NULL);
+    int status;
+    server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, &status);
+    if (status != AOF_OK) {
+        exit(1);
+    }
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
 
     if (incr_aof_len) {
@@ -749,13 +844,6 @@ void aofOpenIfNeededOnServerStart(void) {
     } else {
         serverLog(LL_NOTICE, "Creating AOF incr file %s on server start", aof_name);
     }
-}
-
-int aofFileExist(char *filename) {
-    sds file_path = makePath(server.aof_dirname, filename);
-    int ret = fileExist(file_path);
-    sdsfree(file_path);
-    return ret;
 }
 
 /* Called in `rewriteAppendOnlyFileBackground`. If `server.aof_state`
@@ -790,7 +878,7 @@ int openNewIncrAofForAppend(void) {
         new_aof_name = sdsdup(getNewIncrAofName(temp_am));
     }
     sds new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
-    newfd = open(new_aof_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_aof_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     sdsfree(new_aof_filepath);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_aof_name, strerror(errno));
@@ -1179,7 +1267,9 @@ void flushAppendOnlyFile(int force) {
                 }
             } else {
                 /* If the ftruncate() succeeded we can set nwritten to
-                 * -1 since there is no longer partial data into the AOF. */
+                 * -1 since there is no longer partial data into the AOF.
+                 * ftruncate() doesn't move the file offset, so the retry
+                 * relies on aof_fd being opened with O_APPEND. */
                 nwritten = -1;
             }
             server.aof_last_write_errno = ENOSPC;
@@ -1304,7 +1394,7 @@ sds genAofTimestampAnnotationIfNeeded(int force) {
 
     if (force || server.aof_cur_timestamp < server.unixtime) {
         server.aof_cur_timestamp = force ? time(NULL) : server.unixtime;
-        ts = sdscatfmt(sdsempty(), "#TS:%I\r\n", server.aof_cur_timestamp);
+        ts = sdscatfmt(sdsempty(), "#TS:%I\r\n", (long long)server.aof_cur_timestamp);
         serverAssert(sdslen(ts) <= AOF_ANNOTATION_LINE_MAX_LEN);
     }
     return ts;
@@ -1424,7 +1514,13 @@ int loadSingleAppendOnlyFile(char *filename) {
         }
     }
 
-    if (fp && valkey_fstat(fileno(fp), &sb) != -1 && sb.st_size == 0) {
+    if (valkey_fstat(fileno(fp), &sb) == -1) {
+        serverLog(LL_WARNING, "Fatal error: can't fstat the append log file %s: %s", filename, strerror(errno));
+        fclose(fp);
+        sdsfree(aof_filepath);
+        return AOF_OPEN_ERR;
+    }
+    if (sb.st_size == 0) {
         fclose(fp);
         sdsfree(aof_filepath);
         return AOF_EMPTY;
@@ -1675,10 +1771,32 @@ int loadAppendOnlyFiles(aofManifest *am) {
      *    has only one base AOF record, and the file name of this base AOF is 'server.aof_filename',
      *    and the 'server.aof_filename' file not exist in 'server.aof_dirname' directory
      * */
-    if (fileExist(server.aof_filename)) {
-        if (!dirExists(server.aof_dirname) || (am->base_aof_info == NULL && listLength(am->incr_aof_list) == 0) ||
-            (am->base_aof_info != NULL && listLength(am->incr_aof_list) == 0 &&
-             !strcmp(am->base_aof_info->file_name, server.aof_filename) && !aofFileExist(server.aof_filename))) {
+    int old_aof_res = aofCheckPathExists(server.aof_filename, 0, NULL);
+    if (old_aof_res == -1) {
+        serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", server.aof_filename, strerror(errno));
+        return AOF_OPEN_ERR;
+    }
+    if (old_aof_res == 1) {
+        int dir_res = aofCheckPathExists(server.aof_dirname, 1, NULL);
+        if (dir_res == -1) {
+            serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname,
+                      strerror(errno));
+            return AOF_OPEN_ERR;
+        }
+        int need_upgrade = !dir_res || (am->base_aof_info == NULL && listLength(am->incr_aof_list) == 0);
+        if (!need_upgrade && am->base_aof_info != NULL && listLength(am->incr_aof_list) == 0 &&
+            !strcmp(am->base_aof_info->file_name, server.aof_filename)) {
+            sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
+            int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
+            if (migrated_res == -1) {
+                serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
+                sdsfree(migrated_path);
+                return AOF_OPEN_ERR;
+            }
+            sdsfree(migrated_path);
+            if (migrated_res == 0) need_upgrade = 1;
+        }
+        if (need_upgrade) {
             aofUpgradePrepare(am);
         }
     }
@@ -1709,7 +1827,11 @@ int loadAppendOnlyFiles(aofManifest *am) {
         serverAssert(am->base_aof_info->file_type == AOF_FILE_TYPE_BASE);
         aof_name = (char *)am->base_aof_info->file_name;
         updateLoadingFileName(aof_name);
-        base_size = getAppendOnlyFileSize(aof_name, NULL);
+        base_size = getAppendOnlyFileSize(aof_name, &status);
+        if (status != AOF_OK) {
+            ret = status == AOF_NOT_EXIST ? AOF_FAILED : status;
+            goto cleanup;
+        }
         last_file = ++aof_num == total_num;
         start = ustime();
         ret = loadSingleAppendOnlyFile(aof_name);
@@ -1969,7 +2091,10 @@ static int rioWriteHashIteratorCursor(rio *r, hashTypeIterator *hi, int what) {
 int rewriteHashObject(rio *r, robj *key, robj *o) {
     hashTypeIterator hi;
     long long count = 0, volatile_items = 0, non_volatile_items;
-    /* First serialize volatile items if exist */
+    /* First serialize volatile items if exist. The volatile iterator returns
+     * expired fields too: replicas and servers in import mode must preserve
+     * expired-but-unreaped fields so they stay consistent with their
+     * primary/import source until an explicit HDEL/DEL arrives. */
     if (hashTypeHasVolatileFields(o)) {
         hashTypeInitVolatileIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {
@@ -2347,14 +2472,17 @@ int rewriteAppendOnlyFileRio(rio *aof) {
 
     if (rewriteFunctions(aof) == C_ERR) goto werr;
 
+    if (clusterAOFSaveSlotImports(aof) == C_ERR) goto werr;
+
     for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
         serverDb *db = server.db[j];
+        if (db == NULL) continue;
+        if (kvstoreSize(db->keys) + kvstoreImportingSize(db->keys) == 0) continue;
 
         /* SELECT the new DB */
         if (rewriteSelectDbRio(aof, j) == C_ERR) goto werr;
 
-        kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
+        kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
         /* Iterate this DB writing every entry */
         void *next;
         while (kvstoreIteratorNext(kvs_it, &next)) {

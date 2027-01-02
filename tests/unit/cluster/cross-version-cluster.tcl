@@ -35,6 +35,36 @@ tags {external:skip needs:other-server cluster singledb} {
             }
         }
     }
+
+    test "Cross version cluster - valkey-cli reshard" {
+        start_server {tags {tls:skip} config "minimal-cluster-legacy.conf" start-other-server 1} {
+            start_server {config "minimal-cluster-legacy.conf" start-other-server 1} {
+                r cluster addslotsrange 0 16383
+                r cluster meet [srv -1 host] [srv -1 port]
+                wait_for_condition 1000 50 {
+                    [cluster_meet_completed 1 [srv -1 host] [srv -1 port]]
+                } else {
+                    fail "Cluster meet did not complete"
+                }
+                wait_for_cluster_propagation
+                wait_for_condition 1000 50 {
+                    [CI 0 cluster_state] eq {ok} &&
+                    [CI 1 cluster_state] eq {ok}
+                } else {
+                    fail "Cluster doesn't stabilize"
+                }
+
+                # "{06S}" is mapped to slot 0.
+                r set "{06S}" value
+                exec $::VALKEY_CLI_BIN --cluster-yes --cluster reshard [srv 0 host]:[srv 0 port] \
+                                --cluster-from [r cluster myid] \
+                                --cluster-to [r -1 cluster myid] \
+                                --cluster-slots 1
+
+                assert_equal value [r -1 get "{06S}"]
+            }
+        }
+    }
 }
 
 tags {external:skip needs:other-server cluster singledb compatible-redis} {

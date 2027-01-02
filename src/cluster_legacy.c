@@ -2138,6 +2138,7 @@ void freeClusterNode(clusterNode *n) {
     sdsfree(n->announce_client_ipv6);
     raxFree(n->fail_reports);
     zfree(n->replicas);
+    clusterFreeNodesSlotsInfo(n);
     zfree(n);
 }
 
@@ -2943,8 +2944,18 @@ static void clusterLogSlotRangeMigration(int first_slot,
  *
  * The 'sender' is the node for which we received a configuration update.
  * Sometimes it is not actually the "Sender" of the information, like in the
- * case we receive the info via an UPDATE packet. */
-void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) {
+ * case we receive the info via an UPDATE packet.
+ *
+ * The 'advertised_shard_id' is the shard id carried by the PING/PONG that
+ * reported these slots, or NULL when it is unavailable. It is used only by the
+ * empty-shard special case below, where the sender may have deliberately
+ * changed its shard id, for example after CLUSTER RESET or CLUSTER REPLICATE
+ * NO ONE. Do not apply it to sender->shard_id before calling this function:
+ * shard ids may still be diverged after a rolling upgrade, and a node that
+ * owns slots must keep following its locally known shard mate after a failover.
+ * With divergent shard ids, e.g. during an upgrade from a version without shard
+ * ids, a failover in an empty shard is not followed automatically. */
+void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
     /* The dirty slots list is a list of slots for which we lose the ownership
@@ -3175,8 +3186,15 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
      * the new primary if my current config epoch is lower than the
      * sender's. */
     if (!new_primary && myself->replicaof != sender && sender_slots == 0 && myself->numslots == 0 &&
-        nodeEpoch(myself) < senderConfigEpoch && are_in_same_shard) {
-        new_primary = sender;
+        nodeEpoch(myself) < senderConfigEpoch) {
+        /* The sender may have deliberately changed its shard id, for example
+         * after CLUSTER RESET or CLUSTER REPLICATE NO ONE. Prefer the advertised
+         * id here, falling back to the local view; slot-owning failover above
+         * still uses the local view. */
+        int sender_in_my_shard = are_in_same_shard;
+        if (advertised_shard_id != NULL)
+            sender_in_my_shard = memcmp(advertised_shard_id, myself->shard_id, CLUSTER_NAMELEN) == 0;
+        if (sender_in_my_shard) new_primary = sender;
     }
 
     /* If the shard to which this node (myself) belongs loses all of
@@ -3408,6 +3426,46 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
     }
 
     return totlen;
+}
+
+/* Read the shard_id advertised in a PING/PONG message for the empty-shard
+ * check in clusterUpdateSlotsConfigWith(), where it distinguishes a deliberate
+ * shard change from a failover within the local shard.
+ *
+ * The value is deliberately not written to sender->shard_id. Shard ids can be
+ * temporarily divergent after a rolling upgrade; applying the advertised id
+ * before clusterUpdateSlotsConfigWith() would change which shard a node that
+ * still owns slots belongs to, and could break failover handling. Normal
+ * extension processing below remains responsible for converging shard ids.
+ *
+ * NULL means the sender did not advertise a shard_id. Returns 1 if the link is
+ * still valid, or 0 if it was freed after receiving an invalid shard_id. */
+static int getMessageAdvertisedShardId(clusterMsg *hdr, clusterNode *sender, clusterLink *link, const char **shard_id) {
+    *shard_id = NULL;
+    uint16_t extensions = ntohs(hdr->extensions);
+    clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
+    while (extensions--) {
+        uint16_t type = ntohs(ext->type);
+        if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
+            clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
+            const char *ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before using it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, sender->human_nodename);
+                freeClusterLink(link);
+                return 0;
+            }
+            *shard_id = ext_shardid;
+            break;
+        }
+        ext = getNextPingExt(ext);
+    }
+    return 1;
 }
 
 /* Values received from peers are persisted to nodes.conf, so ignore any that
@@ -4126,8 +4184,11 @@ int clusterProcessPacket(clusterLink *link) {
 
                     /* Primary turned into a replica! Reconfigure the node. */
                     if (sender_claimed_primary && areInSameShard(sender_claimed_primary, sender)) {
-                        /* `sender` was a primary and was in the same shard as its new primary */
-                        if (nodeEpoch(sender) > sender_claimed_config_epoch ||
+                        /* `sender` was a primary in the same shard as its new primary. Its own
+                         * epoch shows the claim is stale only while it owns slots. Without slots,
+                         * that epoch can come from collision handling or a stale primary claim,
+                         * and its replica claims never carry a higher one. */
+                        if ((sender->numslots > 0 && nodeEpoch(sender) > sender_claimed_config_epoch) ||
                             nodeEpoch(sender_claimed_primary) > sender_claimed_config_epoch) {
                             serverLog(LL_NOTICE,
                                       "Ignore stale message from %.40s (%s) in shard %.40s;"
@@ -4299,7 +4360,9 @@ int clusterProcessPacket(clusterLink *link) {
             /* 1) If the sender of the message is a primary, and we detected that
              *    the set of slots it claims changed, scan the slots to see if we
              *    need to update our configuration. */
-            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, hdr->myslots);
+            const char *advertised_shard_id = NULL;
+            if (!getMessageAdvertisedShardId(hdr, sender, link, &advertised_shard_id)) return 0;
+            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, hdr->myslots, advertised_shard_id);
 
             /* 2) We also check for the reverse condition, that is, the sender
              *    claims to serve slots we know are served by a primary with a
@@ -4425,7 +4488,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check the bitmap of served slots and update our
          * config accordingly. */
-        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, hdr->data.update.nodecfg.slots);
+        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, hdr->data.update.nodecfg.slots, NULL);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&hdr->data.module.msg, sender);
     } else {
@@ -4801,6 +4864,8 @@ void clusterSendPing(clusterLink *link, int type) {
      * message to). However practically there may be less valid nodes since
      * nodes in handshake state, disconnected, are not considered. */
     int freshnodes = dictSize(server.cluster->nodes) - 2;
+    /* Negative when we only know ourselves, e.g. replying to a node we don't know yet. */
+    if (freshnodes < 0) freshnodes = 0;
 
     /* How many gossip sections we want to add? 1/10 of the number of nodes
      * and anyway at least 3. Why 1/10?
@@ -6677,10 +6742,11 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
-        /* Check if we are assigned to this slot or if we are importing it.
-         * In both cases check the next slot as the configuration makes
-         * sense. */
-        if (server.cluster->slots[j] == myself || getImportingSlotSource(j) != NULL) continue;
+        /* Check if we are assigned to this slot or if we are importing it
+         * (including unfinished atomic imports scheduled for cleanup above).
+         * In those cases check the next slot so we neither claim an unassigned
+         * importing slot nor interfere with deferred import cleanup. */
+        if (server.cluster->slots[j] == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -6918,6 +6984,15 @@ sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) {
 void clusterGenNodesSlotsInfo(int filter) {
     clusterNode *n = NULL;
     int start = -1;
+
+    /* Callers free the slot info only for the nodes they output, so a node
+     * can keep slot info from an earlier call. Reset it on every node, so the
+     * ranges are not appended to stale ones and each buffer is sized for the
+     * node's current number of slots. */
+    dictIterator *di = dictGetIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) clusterFreeNodesSlotsInfo(dictGetVal(de));
+    dictReleaseIterator(di);
 
     for (int i = 0; i <= CLUSTER_SLOTS; i++) {
         /* Find start node and slot id. */

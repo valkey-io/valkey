@@ -61,6 +61,12 @@ proc sanitizer_errors_from_file {filename} {
             continue
         }
 
+        # Ignore LeakSanitizer's ptrace probe warning, which our SIGTERM causes
+        # by interrupting the probe's waitpid.
+        if {[string match {*WARNING: ptrace appears to be blocked*} $line]} {
+            continue
+        }
+
         # GCC UBSAN output does not contain 'Sanitizer' but 'runtime error'.
         if {[string match {*runtime error*} $line] ||
             [string match {*Sanitizer*} $line]} {
@@ -69,6 +75,12 @@ proc sanitizer_errors_from_file {filename} {
     }
 
     return ""
+}
+
+# Return 1 if the sanitizer stderr holds LeakSanitizer's ptrace probe warning.
+proc sanitizer_ptrace_warning_in_file {filename} {
+    set log [exec cat $filename]
+    return [string match {*WARNING: ptrace appears to be blocked*} $log]
 }
 
 proc getInfoProperty {infostr property} {

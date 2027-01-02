@@ -1761,5 +1761,141 @@ start_server {tags {"acl external:skip"}} {
         r ACL DELUSER leak-copy
     }
 
+    test {CLIENT TRACKING BCAST cannot leak key names from an unauthorized DB} {
+        r ACL SETUSER leak-tracking on nopass +@all ~* db=1
+        test_defer {r ACL DELUSER leak-tracking}
+
+        # RESP3 client confined to DB 1: invalidations are pushed on its own connection.
+        set rc [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc close}
+        $rc auth leak-tracking password
+        $rc hello 3
+        assert_equal "OK" [$rc select 1]
+
+        # Whether BCAST tracking is refused to this user or only filtered,
+        # no key name of DB 0 may reach it.
+        catch {$rc client tracking on bcast}
+
+        r select 0
+        test_defer {r del secret-tracking}
+        r set secret-tracking "top-secret-db0"
+
+        # Broadcasts are queued before the server reads a command sent after
+        # this second reply, so an invalidation of the SET can only precede
+        # the PONG.
+        assert_equal "top-secret-db0" [r get secret-tracking]
+        assert_equal "PONG" [$rc ping]
+    }
+
+    test {CLIENT TRACKING BCAST requires access to all databases} {
+        r ACL SETUSER db-tracking on nopass +@all ~* db=1
+        test_defer {r ACL DELUSER db-tracking}
+
+        set rc [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc close}
+        $rc auth db-tracking password
+
+        r ACL LOG RESET
+        assert_error "*NOPERM*database*" {$rc client tracking on bcast}
+        set entry [lindex [r ACL LOG] 0]
+        assert_equal "database" [dict get $entry reason]
+        assert_equal "client|tracking" [dict get $entry object]
+        assert_error "*NOPERM*database*" {$rc client tracking on prefix foo noloop BCAST}
+        assert_match "*has no permissions to access database*" [r ACL DRYRUN db-tracking CLIENT TRACKING ON BCAST]
+
+        # Tracking the keys the client reads, and disabling tracking, are not restricted.
+        assert_equal "OK" [r ACL DRYRUN db-tracking CLIENT TRACKING ON]
+        assert_equal "OK" [r ACL DRYRUN db-tracking CLIENT TRACKING OFF BCAST]
+        assert_equal "OK" [$rc client tracking on]
+        assert_equal "OK" [$rc client tracking off]
+
+        # A user that is given every database by id can enable BCAST.
+        set dbs {}
+        for {set j 0} {$j < [lindex [r config get databases] 1]} {incr j} {
+            lappend dbs $j
+        }
+        r ACL SETUSER db-tracking db=[join $dbs ,]
+        assert_equal "OK" [$rc client tracking on bcast]
+    }
+
+    test {CLIENT TRACKING BCAST cannot leak key names after the user is confined to a DB} {
+        # The user has every database, so its connection may enable BCAST.
+        r ACL SETUSER late-db-tracking on nopass +@all ~*
+        test_defer {r ACL DELUSER late-db-tracking}
+
+        set rc [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc close}
+        $rc auth late-db-tracking password
+        $rc hello 3
+        assert_equal "OK" [$rc select 1]
+        assert_equal "OK" [$rc client tracking on bcast]
+
+        # Confine the user to DB 1 while that connection is still registered.
+        r ACL SETUSER late-db-tracking db=1
+        assert_match "*has no permissions to access database*" [r ACL DRYRUN late-db-tracking CLIENT TRACKING ON BCAST]
+
+        r select 0
+        test_defer {r del secret-late-tracking}
+        r set secret-late-tracking "top-secret-db0"
+
+        # Broadcasts are queued before the server reads a command sent after
+        # this second reply, so an invalidation of the SET can only precede
+        # the PONG. Whether the server closes the connection, disables its
+        # tracking or filters the broadcast, no key name of DB 0 may reach it.
+        assert_equal "top-secret-db0" [r get secret-late-tracking]
+        catch {$rc ping} reply
+        assert_no_match "*secret-late-tracking*" $reply
+    }
+
+    test {CLIENT TRACKING BCAST client is closed when its user can no longer enable it} {
+        r ACL SETROLE bcast-role +@all ~*
+        test_defer {r ACL DELROLE bcast-role}
+        r ACL SETUSER bcast-by-role on nopass role=bcast-role
+        test_defer {r ACL DELUSER bcast-by-role}
+        r ACL SETUSER bcast-db1 on nopass +@all ~* db=1
+        test_defer {r ACL DELUSER bcast-db1}
+
+        # Loses the permission when its role is confined to DB 1.
+        set rc1 [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc1 close}
+        $rc1 auth bcast-by-role password
+        $rc1 hello 3
+        assert_equal "OK" [$rc1 client tracking on bcast]
+        r ACL SETROLE bcast-role db=1
+
+        # Loses the permission when it authenticates as a user confined to DB 1.
+        set rc2 [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc2 close}
+        $rc2 hello 3
+        assert_equal "OK" [$rc2 client tracking on bcast]
+        assert_equal "OK" [$rc2 auth bcast-db1 password]
+
+        # Keeps the permission.
+        set rc3 [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rc3 close}
+        $rc3 hello 3
+        assert_equal "OK" [$rc3 client tracking on bcast]
+
+        r select 0
+        test_defer {r del bcast-key}
+        r set bcast-key foo
+
+        # Broadcasts are queued before the server reads a command sent after
+        # this second reply, so the invalidation of the SET precedes the PONG.
+        assert_equal "foo" [r get bcast-key]
+        assert_equal {invalidate bcast-key} [$rc3 ping]
+        assert_equal "PONG" [$rc3 read]
+
+        wait_for_condition 50 100 {
+            ![string match {*user=bcast-*} [r client list]]
+        } else {
+            fail "Clients that lost the permission are still connected: [r client list]"
+        }
+        foreach rc [list $rc1 $rc2] {
+            catch {$rc ping} reply
+            assert_no_match "*bcast-key*" $reply
+        }
+    }
+
     $r2 close
 }

@@ -35,6 +35,8 @@
  */
 
 #include "lzfP.h"
+#include "zmalloc.h"
+#include <pthread.h>
 
 #define HSIZE (1 << (HLOG))
 
@@ -105,17 +107,10 @@
  *
  */
 NO_SANITIZE("alignment")
-size_t
-lzf_compress (const void *const in_data, size_t in_len,
-	      void *out_data, size_t out_len
-#if LZF_STATE_ARG
-              , LZF_STATE htab
-#endif
-              )
+static size_t
+lzf_compress_with (const void *const in_data, size_t in_len,
+                   void *out_data, size_t out_len, LZF_HSLOT *htab)
 {
-#if !LZF_STATE_ARG
-  LZF_STATE htab;
-#endif
   const u8 *ip = (const u8 *)in_data;
         u8 *op = (u8 *)out_data;
   const u8 *in_end  = ip + in_len;
@@ -141,7 +136,7 @@ lzf_compress (const void *const in_data, size_t in_len,
     return 0;
 
 #if INIT_HTAB
-  memset (htab, 0, sizeof (htab));
+  memset (htab, 0, sizeof (LZF_STATE));
 #endif
 
   lit = 0; op++; /* start run */
@@ -300,3 +295,38 @@ lzf_compress (const void *const in_data, size_t in_len,
   return op - (u8 *)out_data;
 }
 
+/* The hash table is too large for the stack: with gcc's stack clash protection
+ * each call touches all of its pages, which can take longer than compressing the
+ * input. So each thread that compresses allocates one, and frees it at its end. */
+static _Thread_local LZF_HSLOT *htab;
+static pthread_key_t htab_key;
+static int have_htab_key; /* without one the table is never freed */
+static pthread_once_t htab_once = PTHREAD_ONCE_INIT;
+
+static void
+free_htab (void *table)
+{
+  htab = NULL; /* another destructor of this thread may still compress */
+  zfree (table);
+}
+
+static void
+create_htab_key (void)
+{
+  have_htab_key = !pthread_key_create (&htab_key, free_htab);
+}
+
+size_t
+lzf_compress (const void *const in_data, size_t in_len,
+	      void *out_data, size_t out_len)
+{
+  if (!htab)
+    {
+      pthread_once (&htab_once, create_htab_key);
+      htab = ztrymalloc (sizeof (LZF_STATE));
+      if (!htab)
+        return 0; /* the caller then stores the data uncompressed */
+      if (have_htab_key) pthread_setspecific (htab_key, htab);
+    }
+  return lzf_compress_with (in_data, in_len, out_data, out_len, htab);
+}

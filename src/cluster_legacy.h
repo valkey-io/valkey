@@ -53,6 +53,7 @@ typedef enum {
 /* clusterLink encapsulates everything needed to talk with a remote node. */
 typedef struct clusterLink {
     mstime_t ctime;                        /* Link creation time */
+    mstime_t last_pong_received;           /* Last direct PONG on this outbound link, or 0 */
     connection *conn;                      /* Connection to remote node */
     list *send_msg_queue;                  /* List of messages to be sent */
     size_t head_msg_send_offset;           /* Number of bytes already sent of message at head of queue */

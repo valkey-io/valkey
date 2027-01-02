@@ -1,6 +1,7 @@
 # Primitive tests on cluster-enabled server using valkey-cli
 
 source tests/support/cli.tcl
+source tests/support/cluster_util.tcl
 
 # cluster creation is complicated with TLS, and the current tests don't really need that coverage
 tags {tls:skip external:skip cluster singledb} {
@@ -767,5 +768,77 @@ start_multiple_servers 3 [list overrides $base_conf] {
         assert_equal 1 $status
     }
 } ;# stop servers
+
+proc write_keys_to_master0 {} {
+    # master0 has slots 0-5460 by default in a 3-node cluster
+    # {06S}->slot 0, {Qi}->slot 1, {5L5}->slot 2
+    foreach tag [list "{06S}" "{Qi}" "{5L5}"] {
+        populate 5 "${tag}key:" 3
+    }
+}
+
+# Test valkey-cli --cluster rebalance without CROSSSLOT error
+# when --user is specified without -a (no password).
+
+# Test 1: rebalance without --user and without -a
+start_cluster 3 0 {} {
+    test {Rebalance without --user and without -a should succeed} {
+        write_keys_to_master0
+
+        set master0_id [R 0 CLUSTER MYID]
+        set status [catch {
+            exec $::VALKEY_CLI_BIN --cluster-yes --cluster rebalance \
+                               127.0.0.1:[srv 0 port] \
+                               --cluster-weight ${master0_id}=0 \
+                               --cluster-timeout 10000
+        } output]
+        assert_equal 0 $status
+        assert_no_match "*CROSSSLOT*" $output
+    }
+}
+
+# Test 2: rebalance with --user but no -a (the bug case)
+start_cluster 3 0 {} {
+    test {Rebalance with --user but no -a should not CROSSSLOT} {
+        for {set i 0} {$i < 3} {incr i} {
+            R $i ACL SETUSER testuser on nopass +@all ~*
+        }
+        write_keys_to_master0
+
+        set master0_id [R 0 CLUSTER MYID]
+        set status [catch {
+            exec $::VALKEY_CLI_BIN --cluster-yes --cluster rebalance \
+                               127.0.0.1:[srv 0 port] \
+                               --user testuser \
+                               --cluster-weight ${master0_id}=0 \
+                               --cluster-timeout 10000
+        } output]
+        assert_equal 0 $status
+        assert_no_match "*CROSSSLOT*" $output
+    }
+}
+
+# Test 3: rebalance with --user and -a
+start_cluster 3 0 {} {
+    test {Rebalance with --user and -a should succeed} {
+        for {set i 0} {$i < 3} {incr i} {
+            R $i ACL SETUSER testuser2 on >testpass +@all ~*
+        }
+        write_keys_to_master0
+
+        set master0_id [R 0 CLUSTER MYID]
+        set status [catch {
+            exec $::VALKEY_CLI_BIN --cluster-yes --cluster rebalance \
+                               127.0.0.1:[srv 0 port] \
+                               --user testuser2 \
+                               -a testpass \
+                               --no-auth-warning \
+                               --cluster-weight ${master0_id}=0 \
+                               --cluster-timeout 10000
+        } output]
+        assert_equal 0 $status
+        assert_no_match "*CROSSSLOT*" $output
+    }
+}
 
 }

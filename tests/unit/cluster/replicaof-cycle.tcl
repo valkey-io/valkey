@@ -13,7 +13,7 @@ set ::CLUSTERMSG_TYPE_MEET 2
 # `primary_name`. `extra_flags` is OR-ed into the header flags. The observer
 # copies them onto the sender, so the test can wait for a marker after the
 # packet is handled.
-proc create_cluster_msg {type sender_name sender_port sender_cport config_epoch primary_name extra_flags} {
+proc create_cluster_msg {type sender_name sender_port sender_cport config_epoch primary_name extra_flags {shard_id {}}} {
     set CLUSTER_NAMELEN 40
     set CLUSTER_SLOTS 16384
     set NET_IP_STR_LEN 46
@@ -36,13 +36,18 @@ proc create_cluster_msg {type sender_name sender_port sender_cport config_epoch 
     append packet [string repeat "\x00" [expr {$CLUSTER_SLOTS / 8}]] ;# myslots
     append packet [string range "${primary_name}[string repeat "\x00" $CLUSTER_NAMELEN]" 0 [expr {$CLUSTER_NAMELEN - 1}]]
     append packet [string repeat "\x00" $NET_IP_STR_LEN]   ;# myip
-    append packet [binary format S 0]                      ;# extensions
+    append packet [binary format S [expr {$shard_id eq {} ? 0 : 1}]] ;# extensions
     append packet [string repeat "\x00" 30]                ;# notused1
     append packet [binary format S 0]                      ;# pport
     append packet [binary format S $sender_cport]          ;# cport
     append packet [binary format S [expr {$role | $extra_flags}]]
     append packet [binary format c 0]                      ;# state
-    append packet [binary format ccc 0 0 0]                ;# mflags
+    append packet [binary format c [expr {$shard_id eq {} ? 0 : 4}]] ;# mflags[0], CLUSTERMSG_FLAG0_EXT_DATA
+    append packet [binary format cc 0 0]                   ;# mflags[1..2]
+    if {$shard_id ne {}} {
+        # A shard id extension: length, type CLUSTERMSG_EXT_TYPE_SHARDID, unused, shard id.
+        append packet [binary format I 48] [binary format S 3] [binary format S 0] $shard_id
+    }
     return [string replace $packet 4 7 [binary format I [string length $packet]]]
 }
 
@@ -226,11 +231,11 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
 # The same-shard stale check must not drop the current claims of a replica
 # without slots after a stale primary claim from it, such as a MEET built
 # before CLUSTER REPLICATE. It must still drop a stale replica claim from a
-# node that owns the shard's slots.
-proc send_msg_from {obs type from_idx config_epoch primary_name} {
+# node that owns the shard's slots. A stale MEET primary claim is ignored.
+proc send_msg_from {obs type from_idx config_epoch primary_name {shard_id {}}} {
     set port [srv -$from_idx port]
     send_to_cluster_bus $obs [create_cluster_msg $type $::cid($from_idx) $port \
-        [expr {$port + 10000}] $config_epoch $primary_name 0]
+        [expr {$port + 10000}] $config_epoch $primary_name 0 $shard_id]
 }
 
 # R0 is the primary, R1 and R2 are its replicas.
@@ -238,6 +243,10 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
     set p 0
     set x 1
     set y 2
+    # The forged packets advertise currentEpoch 0, so P's current epoch does not
+    # follow them. Track the highest config epoch they used, so that each claim
+    # carries an epoch above any epoch P already holds for X.
+    set max_epoch 0
     for {set i 0} {$i < 3} {incr i} {
         set ::cid($i) [R $i cluster myid]
     }
@@ -252,15 +261,35 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
 
             # A primary claim with an epoch above any epoch P knows, as a node
             # sends it after a configEpoch collision before CLUSTER REPLICATE.
-            set epoch [expr {[CI $p cluster_current_epoch] + 5}]
+            set epoch [expr {max([CI $p cluster_current_epoch], $max_epoch) + 5}]
+            set max_epoch $epoch
             pause_process [srv -$x pid]
+            set loglines [count_log_lines -$p]
             send_msg_from $p $type $x $epoch {}
-            wait_for_condition 100 50 {
-                [view_has_flag $p $x master]
+            if {$type == $::CLUSTERMSG_TYPE_MEET} {
+                # A MEET with no slots and no shard id from a replica of the
+                # shard's slot owner is the handshake MEET X built while it
+                # was still a primary: P ignores its claim.
+                wait_for_log_messages -$p [list "*Ignore stale primary claim from $::cid($x)*"] $loglines 100 50
+                assert_equal $::cid($p) [view_primary_of $p $x]
+
+                # CLUSTER NODES shows the primary's epoch for a replica, so make X a primary
+                # with a lower PING claim: its own epoch is then lower only if the MEET's was not stored.
+                send_msg_from $p $::CLUSTERMSG_TYPE_PING $x [expr {$epoch - 1}] {}
+                wait_for_condition 100 50 {
+                    [view_has_flag $p $x master]
+                } else {
+                    fail "PING primary claim was not applied"
+                }
+                assert_equal [expr {$epoch - 1}] [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             } else {
-                fail "stale primary claim was not applied"
+                wait_for_condition 100 50 {
+                    [view_has_flag $p $x master]
+                } else {
+                    fail "stale primary claim was not applied"
+                }
+                assert_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             }
-            assert_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             resume_process [srv -$x pid]
 
             # X's own replica claims carry P's epoch, which is lower.
@@ -269,6 +298,35 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
             } else {
                 fail "P does not adopt X as a replica again"
             }
+        }
+    }
+
+    test "MEET with a shard id is not a stale primary claim" {
+        wait_for_condition 100 50 {
+            [view_primary_of $p $x] eq $::cid($p)
+        } else {
+            fail "X is not a replica of P in P's view"
+        }
+
+        set epoch [expr {max([CI $p cluster_current_epoch], $max_epoch) + 5}]
+        set max_epoch $epoch
+        set shard_id [R $x cluster myshardid]
+        pause_process [srv -$x pid]
+        set loglines [count_log_lines -$p]
+        send_msg_from $p $::CLUSTERMSG_TYPE_MEET $x $epoch {} $shard_id
+        wait_for_condition 100 50 {
+            [view_has_flag $p $x master]
+        } else {
+            fail "MEET primary claim with a shard id was not applied"
+        }
+        assert_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
+        verify_no_log_message -$p "*Ignore stale primary claim from $::cid($x)*" $loglines
+        resume_process [srv -$x pid]
+
+        wait_for_condition 100 50 {
+            [view_primary_of $p $x] eq $::cid($p)
+        } else {
+            fail "P does not adopt X as a replica again"
         }
     }
 

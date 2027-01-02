@@ -3539,7 +3539,6 @@ static int noninteractive(int argc, char **argv) {
  *--------------------------------------------------------------------------- */
 
 static int evalMode(int argc, char **argv) {
-    sds script = NULL;
     FILE *fp;
     char buf[1024];
     size_t nread;
@@ -3555,8 +3554,7 @@ static int evalMode(int argc, char **argv) {
                    "help    -- Show Lua script debugging commands.\n\n");
         }
 
-        sdsfree(script);
-        script = sdsempty();
+        sds script = sdsempty();
         got_comma = 0;
         keys = 0;
 

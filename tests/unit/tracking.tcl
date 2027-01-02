@@ -1130,6 +1130,141 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert_equal {PONG} [$rd read]
     }
 
+    test {Tracking source disconnect notifies the redirect client} {
+        clean_all
+        set rd_src [valkey_deferring_client]
+        test_defer [list catch {$rd_src close}]
+        $rd_src CLIENT ID
+        set src_id [$rd_src read]
+        $rd_src CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src read
+        # The data connection is gone, so the redirect client must drop its
+        # whole cache: it gets a NULL invalidation, meaning "all keys".
+        r CLIENT KILL ID $src_id
+        set msg [$rd_redirection read]
+        assert_equal {message __redis__:invalidate {}} $msg
+    }
+
+    test {Tracking source disconnect notifies the redirect client - RESP3} {
+        clean_all
+        set rd_redir3 [valkey_deferring_client]
+        test_defer [list catch {$rd_redir3 close}]
+        $rd_redir3 HELLO 3
+        $rd_redir3 read
+        $rd_redir3 CLIENT ID
+        set redir3_id [$rd_redir3 read]
+        set rd_src [valkey_deferring_client]
+        test_defer [list catch {$rd_src close}]
+        $rd_src CLIENT ID
+        set src_id [$rd_src read]
+        $rd_src CLIENT TRACKING on REDIRECT $redir3_id
+        $rd_src read
+        r CLIENT KILL ID $src_id
+        # RESP3 redirect clients get a push message instead of a Pub/Sub one.
+        assert_equal {invalidate {}} [$rd_redir3 read]
+    }
+
+    test {Tracking source disconnect notifies the redirect client - mixed RESP versions} {
+        clean_all
+        # RESP3 source redirecting to a RESP2 Pub/Sub client. The NULL has to be
+        # encoded with the RESP version of the client that receives it.
+        set rd_src3 [valkey_deferring_client]
+        test_defer [list catch {$rd_src3 close}]
+        $rd_src3 HELLO 3
+        $rd_src3 read
+        $rd_src3 CLIENT ID
+        set src_id [$rd_src3 read]
+        $rd_src3 CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src3 read
+        r CLIENT KILL ID $src_id
+        set msg [$rd_redirection read]
+        assert_equal {message __redis__:invalidate {}} $msg
+    }
+
+    test {Tracking OFF does not notify the redirect client} {
+        clean_all
+        set rd_src [valkey_deferring_client]
+        test_defer [list catch {$rd_src close}]
+        $rd_src CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src read
+        $rd_src CLIENT TRACKING off
+        $rd_src read
+        # A voluntary CLIENT TRACKING off is not a disconnect. Prove nothing was
+        # sent by making a second redirecting client generate the next message:
+        # a stray NULL invalidation would be read instead of the key name.
+        set rd_src2 [valkey_deferring_client]
+        test_defer [list catch {$rd_src2 close}]
+        $rd_src2 CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src2 read
+        $rd_src2 GET offkey
+        $rd_src2 read
+        $rd_sg SET offkey 1
+        set msg [$rd_redirection read]
+        assert_equal {offkey} [lindex $msg 2]
+    }
+
+    test {RESET does not notify the redirect client} {
+        clean_all
+        set rd_src [valkey_deferring_client]
+        test_defer [list catch {$rd_src close}]
+        $rd_src CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src read
+        $rd_src GET resetkey
+        $rd_src read
+        # RESET resets a live connection, so it behaves like CLIENT TRACKING off.
+        $rd_src RESET
+        $rd_src read ; # Consume the +RESET reply.
+        set rd_src2 [valkey_deferring_client]
+        test_defer [list catch {$rd_src2 close}]
+        $rd_src2 CLIENT TRACKING on REDIRECT $redir_id
+        $rd_src2 read
+        $rd_src2 GET resetkey
+        $rd_src2 read
+        $rd_sg SET resetkey 1
+        set msg [$rd_redirection read]
+        assert_equal {resetkey} [lindex $msg 2]
+    }
+
+    test {Tracking source disconnect with a dead redirect target} {
+        clean_all
+        set rd_dead [valkey_deferring_client]
+        $rd_dead CLIENT ID
+        set dead_id [$rd_dead read]
+        set rd_src [valkey_deferring_client]
+        test_defer [list catch {$rd_src close}]
+        $rd_src CLIENT ID
+        set src_id [$rd_src read]
+        # The redirect target has to exist when tracking is enabled, so set up
+        # the redirection and only then let the target go away.
+        $rd_src CLIENT TRACKING on REDIRECT $dead_id
+        $rd_src read
+        $rd_dead close
+        # Closing the local connection does not mean the server has dropped the
+        # client yet; wait until it is really gone so the missing-target path is
+        # the one being exercised.
+        wait_for_condition 50 100 {
+            ![string match "*id=$dead_id *" [r client list]]
+        } else {
+            fail "dead redirect target still in CLIENT LIST"
+        }
+        r CLIENT KILL ID $src_id
+        # The target is gone, so there is nothing to notify and nothing to crash.
+        assert_equal {PONG} [r PING]
+    }
+
+    test {Tracking self-redirect does not crash on disconnect} {
+        clean_all
+        set rd_self [valkey_deferring_client]
+        $rd_self CLIENT ID
+        set self_id [$rd_self read]
+        $rd_self CLIENT TRACKING on REDIRECT $self_id
+        $rd_self read
+        r CLIENT KILL ID $self_id
+        # A client redirecting to itself must not have a reply appended to it
+        # while it is being freed.
+        assert_equal {PONG} [r PING]
+    }
+
     $rd_redirection close
     $rd_sg close
     $rd close

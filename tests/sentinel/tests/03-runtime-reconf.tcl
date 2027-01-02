@@ -255,6 +255,7 @@ test "Config rewrite escapes special characters via sdscatrepr" {
     assert {[string first $expected $content] >= 0}
 
     # Restart sentinel and verify it reloads without error
+    kill_instance sentinel 0
     restart_instance sentinel 0
     wait_for_condition 200 50 {
         [catch {S 0 PING}] == 0
@@ -266,4 +267,24 @@ test "Config rewrite escapes special characters via sdscatrepr" {
 
     S 0 SENTINEL SET mymaster auth-pass ""
     S 0 SENTINEL FLUSHCONFIG
+}
+
+test "Time options larger than INT_MAX survive a config rewrite and a restart" {
+    set info [S 0 SENTINEL PRIMARY mymaster]
+    dict set info primary-reboot-down-after-period 0 ;# Not in the reply, this is the default.
+    set options {down-after-milliseconds failover-timeout primary-reboot-down-after-period}
+    foreach option $options {
+        test_defer [list S 0 SENTINEL SET mymaster $option [dict get $info $option]]
+        assert_equal {OK} [S 0 SENTINEL SET mymaster $option 3000000000]
+    }
+
+    kill_instance sentinel 0
+    restart_instance sentinel 0
+
+    # Write the config again, now from the values that were loaded on startup.
+    S 0 SENTINEL FLUSHCONFIG
+    set content [exec cat [file join "sentinel_0" "sentinel.conf"]]
+    foreach option $options {
+        assert_match "*\nsentinel $option mymaster 3000000000\n*" $content
+    }
 }

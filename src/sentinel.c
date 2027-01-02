@@ -1884,14 +1884,14 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         /* down-after-milliseconds <name> <milliseconds> */
         ri = sentinelGetPrimaryByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->down_after_period = atoi(argv[2]);
+        ri->down_after_period = atoll(argv[2]);
         if (ri->down_after_period <= 0) return "negative or zero time parameter.";
         sentinelPropagateDownAfterPeriod(ri);
     } else if (!strcasecmp(argv[0], "failover-timeout") && argc == 3) {
         /* failover-timeout <name> <milliseconds> */
         ri = sentinelGetPrimaryByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->failover_timeout = atoi(argv[2]);
+        ri->failover_timeout = atoll(argv[2]);
         if (ri->failover_timeout <= 0) return "negative or zero time parameter.";
     } else if (!strcasecmp(argv[0], "parallel-syncs") && argc == 3) {
         /* parallel-syncs <name> <milliseconds> */
@@ -2017,7 +2017,7 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         /* primary-reboot-down-after-period <name> <milliseconds> */
         ri = sentinelGetPrimaryByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->primary_reboot_down_after_period = atoi(argv[2]);
+        ri->primary_reboot_down_after_period = atoll(argv[2]);
         if (ri->primary_reboot_down_after_period < 0) return "negative time parameter.";
     } else {
         return "Unrecognized sentinel configuration statement.";
@@ -2087,16 +2087,16 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel down-after-milliseconds */
         if (primary->down_after_period != sentinel_default_down_after) {
-            line = sdscatprintf(sdsempty(), "sentinel down-after-milliseconds %s %ld", primary->name,
-                                (long)primary->down_after_period);
+            line = sdscatprintf(sdsempty(), "sentinel down-after-milliseconds %s %lld", primary->name,
+                                (long long)primary->down_after_period);
             rewriteConfigRewriteLine(state, "sentinel down-after-milliseconds", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
 
         /* sentinel failover-timeout */
         if (primary->failover_timeout != sentinel_default_failover_timeout) {
-            line = sdscatprintf(sdsempty(), "sentinel failover-timeout %s %ld", primary->name,
-                                (long)primary->failover_timeout);
+            line = sdscatprintf(sdsempty(), "sentinel failover-timeout %s %lld", primary->name,
+                                (long long)primary->failover_timeout);
             rewriteConfigRewriteLine(state, "sentinel failover-timeout", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
@@ -2141,8 +2141,8 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel primary-reboot-down-after-period */
         if (primary->primary_reboot_down_after_period != 0) {
-            line = sdscatprintf(sdsempty(), "sentinel primary-reboot-down-after-period %s %ld", primary->name,
-                                (long)primary->primary_reboot_down_after_period);
+            line = sdscatprintf(sdsempty(), "sentinel primary-reboot-down-after-period %s %lld", primary->name,
+                                (long long)primary->primary_reboot_down_after_period);
             rewriteConfigRewriteLine(state, "sentinel primary-reboot-down-after-period", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
@@ -4848,6 +4848,11 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
     host = announceSentinelAddr(addr);
     ll2string(portstr, sizeof(portstr), addr->port);
 
+    /* A 32 bit primary refuses a FAILOVER timeout above INT_MAX, but accepts the
+     * CLIENT PAUSE sent along with it. That would pause writes without starting a
+     * failover, so never send more than INT_MAX. */
+    if (timeout > INT_MAX) timeout = INT_MAX;
+
     /* Note that we don't check the replies returned by commands, since we
      * will observe instead the effects in the next INFO output. */
     retval = valkeyAsyncCommand(ri->link->cc,
@@ -4857,16 +4862,16 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
     ri->link->pending_commands++;
 
     retval = valkeyAsyncCommand(ri->link->cc,
-                                sentinelDiscardReplyCallback, ri, "%s PAUSE %d WRITE",
+                                sentinelDiscardReplyCallback, ri, "%s PAUSE %lld WRITE",
                                 sentinelInstanceMapCommand(ri, "CLIENT"),
-                                timeout);
+                                (long long)timeout);
     if (retval == C_ERR) return retval;
     ri->link->pending_commands++;
 
     retval = valkeyAsyncCommand(ri->link->cc,
-                                sentinelDiscardReplyCallback, ri, "%s TO %s %s TIMEOUT %d",
+                                sentinelDiscardReplyCallback, ri, "%s TO %s %s TIMEOUT %lld",
                                 sentinelInstanceMapCommand(ri, "FAILOVER"),
-                                host, portstr, timeout);
+                                host, portstr, (long long)timeout);
     if (retval == C_ERR) return retval;
     ri->link->pending_commands++;
 

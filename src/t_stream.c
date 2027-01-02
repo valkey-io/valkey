@@ -2537,11 +2537,7 @@ void xreadCommand(client *c) {
                                  "<consumer> option.");
                 goto cleanup;
             }
-            /* We use just the maximum ID to signal this is a ">" ID, anyway
-             * the code handling the blocking clients will have to update the
-             * ID later in order to match the changing consumer group last ID. */
-            ids[id_idx].ms = UINT64_MAX;
-            ids[id_idx].seq = UINT64_MAX;
+            /* Resolve ">" from the group when serving the stream. */
             continue;
         }
         if (streamParseStrictIDOrReply(c, c->argv[i], ids + id_idx, 0, NULL) != C_OK) goto cleanup;
@@ -2568,7 +2564,7 @@ void xreadCommand(client *c) {
             /* If the consumer is blocked on a group, we always serve it
              * synchronously (serving its local history) if the ID specified
              * was not the special ">" ID. */
-            if (gt->ms != UINT64_MAX || gt->seq != UINT64_MAX) {
+            if (strcmp(objectGetVal(c->argv[streams_arg + streams_count + i]), ">") != 0) {
                 serve_synchronously = 1;
                 serve_history = 1;
             } else if (s->length) {
@@ -2604,21 +2600,24 @@ void xreadCommand(client *c) {
         if (serve_synchronously) {
             arraylen++;
             if (arraylen == 1) arraylen_ptr = addReplyDeferredLen(c);
-            /* streamReplyWithRange() handles the 'start' ID as inclusive,
-             * so start from the next ID, since we want only messages with
-             * IDs greater than start. */
-            streamID start = *gt;
-            streamIncrID(&start);
-
             /* Emit the two elements sub-array consisting of the name
              * of the stream and the data we extracted from it. */
             if (c->resp == 2) addReplyArrayLen(c, 2);
             addReplyBulk(c, c->argv[streams_arg + i]);
 
-            int flags = 0;
-            if (noack) flags |= STREAM_RWR_NOACK;
-            if (serve_history) flags |= STREAM_RWR_HISTORY;
-            delivered = streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
+            /* streamReplyWithRange() handles the 'start' ID as inclusive,
+             * so start from the next ID, since we want only messages with
+             * IDs greater than start. */
+            streamID start = *gt;
+            if (streamIncrID(&start) != C_OK) {
+                /* No pending entry can follow the maximum history ID. */
+                addReplyArrayLen(c, 0);
+            } else {
+                int flags = 0;
+                if (noack) flags |= STREAM_RWR_NOACK;
+                if (serve_history) flags |= STREAM_RWR_HISTORY;
+                delivered = streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
+            }
             if (groups && delivered > 0) {
                 server.dirty++;
                 modified_stream = 1;

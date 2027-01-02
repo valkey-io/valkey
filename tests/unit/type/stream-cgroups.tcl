@@ -73,6 +73,20 @@ start_server {
         assert {[lindex $r2 0 1 0 1] eq {c 3}}
     }
 
+    test {XREADGROUP treats the maximum stream ID as a history cursor} {
+        set maxid 18446744073709551615-18446744073709551615
+        test_defer {r DEL maxstream}
+        r XADD maxstream 1-0 k v
+        r XGROUP CREATE maxstream g 0
+
+        assert_equal {{maxstream {}}} [r XREADGROUP GROUP g c STREAMS maxstream $maxid]
+        assert_equal 0 [lindex [r XPENDING maxstream g] 0]
+        assert_equal {{maxstream {{1-0 {k v}}}}} [r XREADGROUP GROUP g c STREAMS maxstream >]
+
+        # The cursor must not wrap around and return the pending entry.
+        assert_equal {{maxstream {}}} [r XREADGROUP GROUP g c BLOCK 10 STREAMS maxstream $maxid]
+    }
+
     test {XPENDING is able to return pending items} {
         set pending [r XPENDING mystream mygroup - + 10]
         assert {[llength $pending] == 4}
